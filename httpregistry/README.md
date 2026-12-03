@@ -121,10 +121,11 @@ context and a `RequestRecord`:
 | `ID` | the request ID |
 | `Route` | the declared path of the endpoint that served it; empty when unmatched |
 | `Status` | the final status sent; 200 when the handler wrote nothing; 0 when none was sent |
-| `Bytes` | body bytes written |
+| `Bytes` | body bytes written, after any compression |
 | `Duration` | from arrival until the record |
 | `Hijacked` | whether the handler hijacked the connection |
 | `Streamed` | whether the response was sent before the handler returned |
+| `Encoding`, `UncompressedBytes` | the `Content-Encoding` the registry applied (`gzip` or empty), and the body size before it |
 | `Panic`, `Stack` | the recovered value, and its stack for every panic except `http.ErrAbortHandler` |
 | `Err` | the last error passed to `SetLogError(ctx, err)` |
 | `Attrs` | the `slog.Attr` values passed to `AddLogAttrs(ctx, …)`, in order |
@@ -224,6 +225,7 @@ the concrete values. Invalid values panic.
 | `ResponsePolicy.Buffer` | `Buffered` |
 | `ResponsePolicy.CacheControl` | `{Mode: CacheDefault, Value: "private, no-cache"}` |
 | `ResponsePolicy.ETag` | `ETagContent` |
+| `ResponsePolicy.Compress` | `{Mode: CompressGzip, Level: 6}` |
 | `Config.ResponseBufferBytes` | 1 MiB |
 
 Responses a `ServeMux` 404 or 405 produces, and anything sent before routing,
@@ -287,6 +289,45 @@ response. A handler that knows a resource's version can set its own ETag
 responses, responses sent early, other statuses, and other methods are left
 as the handler wrote them; `If-None-Match` on an unsafe method is not
 answered with 412, since the operation has already run by then.
+
+### Compression
+
+`Compress` is a `Compression{Mode, Level}`. With `Mode: CompressGzip`, a
+buffered response sent whole is gzipped when:
+
+- the client accepts gzip: `Accept-Encoding` names `gzip` or `x-gzip`, or
+  `*` without naming gzip, with a q-value above zero;
+- the body is at least 1 KiB;
+- its type is compressible: `text/*`, `+json`, `+xml`, and JSON, XML,
+  JavaScript, and WebAssembly. A response with no `Content-Type` gets the
+  type `net/http` would sniff from the uncompressed body;
+- it has no `Content-Encoding` already, and it is not a 204, 304, 206, or
+  `Content-Range` response.
+
+The registry then sets `Content-Encoding` and the compressed
+`Content-Length` and drops `Accept-Ranges`. Every response of a buffered
+endpoint with `CompressGzip`, compressed or not and sent early or not, gets
+`Vary: Accept-Encoding` unless `Vary` already lists it or is `*`.
+
+A compressed response has different bytes, so a strong ETag gets a `-gzip`
+suffix (`"abc"` becomes `"abc-gzip"`); a weak ETag is unchanged. Either form
+in `If-None-Match` matches, and the 304 carries the form the client would
+have received. The ETag check runs first, so nothing is compressed only to be
+dropped.
+
+`Level` is the gzip level, from `gzip.BestSpeed` (1) to
+`gzip.BestCompression` (9); zero means 6, `gzip.DefaultCompression`'s level.
+Like `CacheControl`, a `Compression` is taken whole: a zero `Mode` takes the
+registry's, and a `Level` without a `Mode` panics. An endpoint's value
+therefore means the same whatever the registry declares. Writers are pooled
+per level.
+
+`CompressOff` never compresses and takes no level. Declare it on an endpoint whose response
+carries a secret next to text an attacker controls (BREACH). Streaming
+endpoints and responses sent early are never compressed. Clients built on
+Go's `http.Client` ask for gzip and decompress it themselves;
+`httptest.NewRequest` sends no `Accept-Encoding`, so tests built on it see
+uncompressed responses.
 
 ## Typed bindings
 
@@ -391,7 +432,7 @@ contains full metadata, activation, effective ordered stages, target kind,
 executable binding details where available, explicit inspection gaps, and its
 resolved `request` and `response` policies. When an unmatched handler is set,
 `unmatched` gives its name, stages, and policies. At the top level,
-`default_request`, `default_response` (with its ETag mode), and `response_buffer_bytes` report the
+`default_request`, `default_response`, and `response_buffer_bytes` report the
 resolved defaults, `request_log` names `Config.Log` (absent when there is
 none), `recovered` is `default` or `custom`, and `request_id` reports
 `Config.RequestID`. The schema version is 5.
@@ -424,5 +465,7 @@ Response tests cover buffering, discarding a partial body on a panic, sending
 early on a flush or a full buffer, streaming endpoints and `ReadFrom`, hijacks
 after buffering, each `Cache-Control` mode, content and handler ETags,
 `If-None-Match` lists and the 304 response, the responses that get no ETag,
-and policy resolution and validation. An architecture check rejects imports of other
+gzip with its headers and ETag forms, `Accept-Encoding` parsing, the types
+and responses that are not compressed, `Vary`, and policy resolution and
+validation. An architecture check rejects imports of other
 Manifest packages that have no approved exception.

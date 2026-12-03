@@ -13,14 +13,29 @@ func contentETag(body []byte) string {
 	return `"` + base64.RawURLEncoding.EncodeToString(sum[:]) + `"`
 }
 
+// gzipETag is the ETag of etag's representation gzipped: a strong ETag
+// gets a -gzip suffix, and a weak one, which names meaning rather than
+// bytes, is unchanged.
+func gzipETag(etag string) string {
+	if tag, ok := scanETag(etag); ok && !strings.HasPrefix(etag, "W/") {
+		return tag[:len(tag)-1] + `-gzip"`
+	}
+	return etag
+}
+
 // noneMatchFails reports whether If-None-Match (all of its field lines)
 // matches etag, so the request's condition is false and the response is 304.
+// With alsoGzip, the gzipped form of a strong etag matches too.
 // It uses RFC 9110's weak comparison: "*" matches any current
 // representation, and W/ prefixes are ignored. As in net/http, reading stops
 // at the first malformed element, across all field lines; tags before it
 // still count.
-func noneMatchFails(fields []string, etag string) bool {
+func noneMatchFails(fields []string, etag string, alsoGzip bool) bool {
 	current, ok := scanETag(etag)
+	gzipped := ""
+	if ok && alsoGzip {
+		gzipped, _ = scanETag(gzipETag(etag))
+	}
 	for _, field := range fields {
 		rest := field
 		for {
@@ -37,7 +52,7 @@ func noneMatchFails(fields []string, etag string) bool {
 			if !good {
 				return false
 			}
-			if ok && tag == current {
+			if ok && (tag == current || tag == gzipped) {
 				return true
 			}
 		}

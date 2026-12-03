@@ -1,6 +1,7 @@
 package httpregistry
 
 import (
+	"compress/gzip"
 	"fmt"
 	"net/http"
 )
@@ -52,6 +53,27 @@ const (
 	ETagHandler ETagMode = "handler"
 )
 
+// CompressMode decides whether a buffered response is compressed.
+type CompressMode string
+
+const (
+	// CompressGzip gzips a buffered response sent whole when the client
+	// accepts gzip and the body is at least 1 KiB of a compressible type.
+	CompressGzip CompressMode = "gzip"
+	// CompressOff never compresses. Declare it for responses that carry a
+	// secret next to text an attacker controls (BREACH).
+	CompressOff CompressMode = "off"
+)
+
+// Compression is a compression policy, taken whole: a zero Mode takes the
+// registry's Compression, and then Level must be zero too. Level is the gzip
+// level, from gzip.BestSpeed (1) to gzip.BestCompression (9); zero means 6,
+// gzip.DefaultCompression's level. CompressOff takes no level.
+type Compression struct {
+	Mode  CompressMode `json:"mode"`
+	Level int          `json:"level,omitzero"`
+}
+
 // CacheControl is a Cache-Control policy. Value is required for CacheFixed
 // and CacheDefault and must be empty for CacheHandler.
 type CacheControl struct {
@@ -68,18 +90,23 @@ type ResponsePolicy struct {
 	// 200 response to GET or HEAD whose ETag matches If-None-Match is sent
 	// as 304 Not Modified.
 	ETag ETagMode `json:"etag"`
+	// Compress decides whether and how the response is compressed.
+	Compress Compression `json:"compress"`
 }
 
 // Library defaults, used for Config fields left zero.
 const (
 	defaultMaxBodyBytes        int64 = 1 << 20
 	defaultResponseBufferBytes int64 = 1 << 20
+	// defaultGzipLevel is what gzip.DefaultCompression means.
+	defaultGzipLevel = 6
 )
 
 var defaultResponse = ResponsePolicy{
 	Buffer:       Buffered,
 	CacheControl: CacheControl{Mode: CacheDefault, Value: "private, no-cache"},
 	ETag:         ETagContent,
+	Compress:     Compression{Mode: CompressGzip, Level: defaultGzipLevel},
 }
 
 // resolveRequest fills p's zero fields from defaults and validates the
@@ -115,6 +142,7 @@ func resolveResponse(p, defaults ResponsePolicy) ResponsePolicy {
 	default:
 		panic(fmt.Sprintf("httpregistry: unknown etag mode %q", p.ETag))
 	}
+	p.Compress = resolveCompression(p.Compress, defaults.Compress)
 	switch p.Buffer {
 	case Buffered, Streaming:
 	default:
@@ -133,6 +161,34 @@ func resolveResponse(p, defaults ResponsePolicy) ResponsePolicy {
 		panic(fmt.Sprintf("httpregistry: unknown cache control mode %q", p.CacheControl.Mode))
 	}
 	return p
+}
+
+// resolveCompression takes defaults when c is zero and validates the result.
+// A Compression is taken whole, so its meaning never depends on the
+// registry's.
+func resolveCompression(c, defaults Compression) Compression {
+	if c.Mode == "" {
+		if c.Level != 0 {
+			panic("httpregistry: compression level requires a mode")
+		}
+		c = defaults
+	}
+	switch c.Mode {
+	case CompressGzip:
+		if c.Level == 0 {
+			c.Level = defaultGzipLevel
+		}
+		if c.Level < gzip.BestSpeed || c.Level > gzip.BestCompression {
+			panic(fmt.Sprintf("httpregistry: gzip level %d is outside 1 to 9", c.Level))
+		}
+	case CompressOff:
+		if c.Level != 0 {
+			panic("httpregistry: compress mode off takes no level")
+		}
+	default:
+		panic(fmt.Sprintf("httpregistry: unknown compress mode %q", c.Mode))
+	}
+	return c
 }
 
 // applyCacheControl sets Cache-Control on h as p declares.
