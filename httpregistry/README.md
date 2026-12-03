@@ -219,5 +219,5 @@ embedded fields, derived inputs and their zero and path options, custom
 handler body decoding against a binding's, custom encoders, ordering, routing
 and route conflicts, `ServeMux` path behavior, trailing placeholders, matched paths, unmatched requests,
 independent instances, frozen registration, strict versus legacy decoding, conflicting mappings, size
-limits, typed invocation, and snapshot isolation. An architecture check rejects dependencies on application
-code and other Manifest packages.
+limits, typed invocation, and snapshot isolation. An architecture check rejects imports of other
+Manifest packages that have no approved exception.

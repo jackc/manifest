@@ -93,5 +93,5 @@ The tests cover the Origin check across methods, each challenge and its
 escaping, the scope error marker, the verified context, the nil-context wiring
 bug, which requests are counted and their `Retry-After`, both options and their
 absence, every construction panic, and the handler options behind a loopback
-proxy with the SDK's server. An architecture check rejects dependencies on
-application code and other Manifest packages.
+proxy with the SDK's server. An architecture check rejects imports of other
+Manifest packages that have no approved exception.
