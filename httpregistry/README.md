@@ -121,7 +121,7 @@ context and a `RequestRecord`:
 | `ID` | the request ID |
 | `Route` | the declared path of the endpoint that served it; empty when unmatched |
 | `Status` | the final status sent; 200 when the handler wrote nothing; 0 when none was sent |
-| `Bytes` | body bytes written, after any compression |
+| `Bytes` | body bytes sent, after any compression; 0 for `HEAD` |
 | `Duration` | from arrival until the record |
 | `Hijacked` | whether the handler hijacked the connection |
 | `Streamed` | whether the response was sent before the handler returned |
@@ -243,13 +243,20 @@ body is unaffected. A binding reports that error as an `InputError`.
 ### Buffering
 
 A `Buffered` response is held until the handler returns, then sent whole with
-a `Content-Length` (unless the handler set one or the status has no body).
-A handler that fails part-way through can therefore still be answered with a
-complete error response, and headers set after writing still apply. The
-response is sent early, and the rest streamed, when the handler flushes,
-when the buffer passes `Config.ResponseBufferBytes`, or on a 101. A hijack is
-refused once anything is buffered. `io.Copy` into a buffered response goes
-through the buffer, so `sendfile` is not used.
+a `Content-Length`, unless the handler set one, the status has no body, or
+the handler declared trailers (HTTP/1.1 carries those only in a chunked
+response). A handler that fails part-way through can therefore still be
+answered with a complete error response, and headers set after writing still
+apply. The response is sent early, and the rest streamed, when the handler
+flushes, when a write would take the buffer past
+`Config.ResponseBufferBytes` (the buffered part is sent and that write goes
+straight through, never copied), or on a 101. A hijack is refused once
+anything is buffered. `io.Copy` into a buffered response goes through the
+buffer, so `sendfile` is not used.
+
+Writes fail as `net/http`'s do, while the handler can still see it:
+`http.ErrBodyNotAllowed` after a status without a body, and
+`http.ErrContentLength` past a `Content-Length` the handler set.
 
 A `Streaming` response is sent as soon as the handler writes the status or
 body, and keeps the wrapped writer's `ReadFrom`. Declare it for event streams,
@@ -309,11 +316,15 @@ The registry then sets `Content-Encoding` and the compressed
 endpoint with `CompressGzip`, compressed or not and sent early or not, gets
 `Vary: Accept-Encoding` unless `Vary` already lists it or is `*`.
 
-A compressed response has different bytes, so a strong ETag gets a `-gzip`
-suffix (`"abc"` becomes `"abc-gzip"`); a weak ETag is unchanged. Either form
-in `If-None-Match` matches, and the 304 carries the form the client would
-have received. The ETag check runs first, so nothing is compressed only to be
-dropped.
+A compressed response is a different representation, so a strong ETag
+becomes weak with a `-gzip` suffix (`"abc"` becomes `W/"abc-gzip"`). The
+suffix keeps the two encodings apart; weak, because the compressed bytes
+depend on the gzip level and the Go release, so the tag cannot promise them
+exactly. A weak ETag is unchanged. `If-None-Match` is checked against the ETag
+of the representation chosen for the request, so a 304 always confirms what
+the client holds. The check runs before compressing, so nothing is
+compressed only to be dropped. A response that declares trailers gets no
+`Content-Length`, compressed or not.
 
 `Level` is the gzip level, from `gzip.BestSpeed` (1) to
 `gzip.BestCompression` (9); zero means 6, `gzip.DefaultCompression`'s level.
@@ -465,7 +476,8 @@ Response tests cover buffering, discarding a partial body on a panic, sending
 early on a flush or a full buffer, streaming endpoints and `ReadFrom`, hijacks
 after buffering, each `Cache-Control` mode, content and handler ETags,
 `If-None-Match` lists and the 304 response, the responses that get no ETag,
-gzip with its headers and ETag forms, `Accept-Encoding` parsing, the types
+gzip with its headers and ETag forms, trailers, write errors, large writes,
+`HEAD` byte counts, `Accept-Encoding` parsing, the types
 and responses that are not compressed, `Vary`, and policy resolution and
 validation. An architecture check rejects imports of other
 Manifest packages that have no approved exception.

@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -425,31 +426,43 @@ func TestGzip(t *testing.T) {
 	require.Equal(t, jsonBody, gunzip(t, w.Body.Bytes()))
 	require.Equal(t, []string{"Accept-Encoding"}, w.Header().Values("Vary"))
 	require.Empty(t, w.Header().Get("Accept-Ranges"))
-	gzETag := strings.TrimSuffix(etag, `"`) + `-gzip"`
+	gzETag := "W/" + strings.TrimSuffix(etag, `"`) + `-gzip"`
 	require.Equal(t, gzETag, w.Header().Get("ETag"))
 	require.Equal(t, "gzip", rec.Encoding)
 	require.EqualValues(t, w.Body.Len(), rec.Bytes)
 	require.EqualValues(t, len(jsonBody), rec.UncompressedBytes)
 
-	// Either form of the ETag revalidates, and the 304 names the form the
-	// client would have received.
+	// Only the ETag of the representation chosen for this request
+	// revalidates, so a 304 always confirms what the client holds.
 	for _, tc := range []struct {
-		inm      string
-		gzip     bool
-		wantETag string
-	}{{etag, true, gzETag}, {gzETag, true, gzETag}, {etag, false, etag}, {gzETag, false, etag}} {
+		inm  string
+		gzip bool
+		want int
+	}{
+		{gzETag, true, 304},
+		{strings.TrimPrefix(gzETag, "W/"), true, 304}, // weak comparison
+		{etag, false, 304},
+		{etag, true, 200},
+		{gzETag, false, 200},
+	} {
 		req := httptest.NewRequest("GET", "/", nil)
 		if tc.gzip {
 			req = gzipRequest("GET")
 		}
 		req.Header.Set("If-None-Match", tc.inm)
 		w := serve(h, req)
-		require.Equal(t, 304, w.Code, tc)
-		require.Empty(t, w.Body.Bytes(), tc)
-		require.Empty(t, w.Header().Get("Content-Encoding"), tc)
-		require.Equal(t, tc.wantETag, w.Header().Get("ETag"), tc)
+		require.Equal(t, tc.want, w.Code, tc)
 		require.Equal(t, "Accept-Encoding", w.Header().Get("Vary"), tc)
-		require.Empty(t, rec.Encoding, tc)
+		wantETag := etag
+		if tc.gzip {
+			wantETag = gzETag
+		}
+		require.Equal(t, wantETag, w.Header().Get("ETag"), tc)
+		if tc.want == 304 {
+			require.Empty(t, w.Body.Bytes(), tc)
+			require.Empty(t, w.Header().Get("Content-Encoding"), tc)
+			require.Empty(t, rec.Encoding, tc)
+		}
 	}
 
 	// HEAD gets the GET's headers.
@@ -462,7 +475,7 @@ func TestGzip(t *testing.T) {
 func TestGzipETagForms(t *testing.T) {
 	for _, tc := range []struct{ set, want string }{
 		{`W/"v1"`, `W/"v1"`},
-		{`"v1"`, `"v1-gzip"`},
+		{`"v1"`, `W/"v1-gzip"`},
 	} {
 		h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{ETag: httpregistry.ETagHandler}, func(rw http.ResponseWriter, r *http.Request) {
 			rw.Header().Set("ETag", tc.set)
@@ -644,6 +657,132 @@ func TestGzipLevel(t *testing.T) {
 			req := gzipRequest("GET")
 			req.URL.Path = "/level" + strconv.Itoa(level)
 			require.Equal(t, reference(level), serve(h, req).Body.Bytes(), level)
+		}
+	}
+}
+
+// chunkRecorder records each Write the registry makes to it.
+type chunkRecorder struct {
+	*httptest.ResponseRecorder
+	chunks []int
+}
+
+func (c *chunkRecorder) Write(p []byte) (int, error) {
+	c.chunks = append(c.chunks, len(p))
+	return c.ResponseRecorder.Write(p)
+}
+
+func TestLargeWritePassesThrough(t *testing.T) {
+	big := strings.Repeat("x", 100)
+	h := registryWith(httpregistry.Config{ResponseBufferBytes: 10}, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(rw, "head")
+		n, err := io.WriteString(rw, big)
+		require.NoError(t, err)
+		require.Equal(t, 100, n)
+		_, _ = io.WriteString(rw, "tail")
+	})
+	w := &chunkRecorder{ResponseRecorder: httptest.NewRecorder()}
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+	require.Equal(t, "head"+big+"tail", w.Body.String())
+	require.Equal(t, []int{4, 100, 4}, w.chunks, "the large write is not copied into the buffer")
+}
+
+func TestWriteErrorsMatchNetHTTP(t *testing.T) {
+	h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Length", "5")
+		n, err := io.WriteString(rw, "abc")
+		require.NoError(t, err)
+		require.Equal(t, 3, n)
+		n, err = io.WriteString(rw, "def")
+		require.ErrorIs(t, err, http.ErrContentLength)
+		require.Zero(t, n)
+		_, err = io.WriteString(rw, "de")
+		require.NoError(t, err, "up to the declared length is still accepted")
+	})
+	w := serve(h, httptest.NewRequest("GET", "/", nil))
+	require.Equal(t, "abcde", w.Body.String())
+
+	for _, status := range []int{204, 304} {
+		h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {
+			rw.WriteHeader(status)
+			n, err := io.WriteString(rw, "body")
+			require.True(t, errors.Is(err, http.ErrBodyNotAllowed), status)
+			require.Zero(t, n)
+		})
+		require.Equal(t, status, serve(h, httptest.NewRequest("GET", "/", nil)).Code)
+	}
+}
+
+func TestTrailers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		gzip bool
+		set  func(http.Header)
+	}{
+		{"declared", "hello", false, func(h http.Header) { h.Set("X-Checksum", "abc") }},
+		{"prefix", "hello", false, func(h http.Header) { h.Set(http.TrailerPrefix+"X-Checksum", "abc") }},
+		{"gzip", jsonBody, true, func(h http.Header) { h.Set("X-Checksum", "abc") }},
+	} {
+		srv := httptest.NewServer(registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {
+			if tc.name != "prefix" {
+				rw.Header().Set("Trailer", "X-Checksum")
+			}
+			rw.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(rw, tc.body)
+			tc.set(rw.Header())
+		}))
+		req, err := http.NewRequest("GET", srv.URL, nil)
+		require.NoError(t, err)
+		if tc.gzip {
+			req.Header.Set("Accept-Encoding", "gzip")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		srv.Close()
+		require.EqualValues(t, -1, resp.ContentLength, tc.name)
+		require.Equal(t, "abc", resp.Trailer.Get("X-Checksum"), tc.name)
+		if tc.gzip {
+			require.Equal(t, "gzip", resp.Header.Get("Content-Encoding"), tc.name)
+			require.Equal(t, tc.body, gunzip(t, body), tc.name)
+		} else {
+			require.Equal(t, tc.body, string(body), tc.name)
+		}
+	}
+}
+
+func TestHEADSendsNoBodyBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		policy   httpregistry.ResponsePolicy
+		gzip     bool
+		encoding string
+	}{
+		{"buffered", httpregistry.ResponsePolicy{}, false, ""},
+		{"gzip", httpregistry.ResponsePolicy{}, true, "gzip"},
+		{"streaming", httpregistry.ResponsePolicy{Buffer: httpregistry.Streaming}, false, ""},
+	} {
+		var cfg httpregistry.Config
+		rec := capture(&cfg)
+		srv := httptest.NewServer(registryWith(cfg, tc.policy, jsonHandler))
+		req, err := http.NewRequest("HEAD", srv.URL, nil)
+		require.NoError(t, err)
+		if tc.gzip {
+			req.Header.Set("Accept-Encoding", "gzip")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		srv.Close()
+		require.Equal(t, tc.encoding, resp.Header.Get("Content-Encoding"), tc.name)
+		require.Zero(t, rec.Bytes, tc.name)
+		require.Zero(t, rec.UncompressedBytes, tc.name)
+		require.Equal(t, tc.encoding, rec.Encoding, tc.name)
+		if tc.name == "buffered" {
+			require.EqualValues(t, len(jsonBody), resp.ContentLength, "HEAD keeps the GET's Content-Length")
 		}
 	}
 }
