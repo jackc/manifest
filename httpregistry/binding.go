@@ -51,7 +51,6 @@ type Binding struct {
 	Inputs               []Input
 	Zero                 []string // parameter fields intentionally left at their zero values
 	JSON                 JSONPolicy
-	MaxBodyBytes         int64 // zero means no binding-level limit
 	RejectUnknownQuery   bool
 	RejectUnexpectedBody bool // for bindings without JSON input
 	Status               int
@@ -66,7 +65,6 @@ type BindingDescription struct {
 	Inputs               []Input    `json:"inputs"`
 	Zero                 []string   `json:"zero_fields,omitempty"`
 	JSON                 JSONPolicy `json:"json"`
-	MaxBodyBytes         int64      `json:"max_body_bytes"`
 	RejectUnknownQuery   bool       `json:"reject_unknown_query"`
 	RejectUnexpectedBody bool       `json:"reject_unexpected_body"`
 	Status               int        `json:"success_status"`

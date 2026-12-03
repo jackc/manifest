@@ -41,8 +41,13 @@ func errorWriter() httpregistry.ErrorWriter {
 	}}
 }
 func registryFor(ep httpregistry.Endpoint, path string) *httpregistry.Registry[metadata] {
+	return limitedRegistryFor(ep, path, 0)
+}
+
+// limitedRegistryFor registers ep with a body limit; zero means none.
+func limitedRegistryFor(ep httpregistry.Endpoint, path string, maxBodyBytes int64) *httpregistry.Registry[metadata] {
 	r := httpregistry.New(compiler)
-	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: path, Metadata: metadata{Public: true}}, ep)
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: path, Metadata: metadata{Public: true}, MaxBodyBytes: maxBodyBytes}, ep)
 	return r
 }
 func TestBindingMapsTypedParameters(t *testing.T) {
@@ -61,7 +66,7 @@ func TestBindingMapsTypedParameters(t *testing.T) {
 		got = p
 		return p, nil
 	}}
-	ep := httpregistry.Bind(op, "dependencies", httpregistry.Binding{JSON: httpregistry.StrictJSON, Status: 201, MaxBodyBytes: 4096, RejectUnknownQuery: true, Errors: errorWriter(), Inputs: []httpregistry.Input{
+	ep := httpregistry.Bind(op, "dependencies", httpregistry.Binding{JSON: httpregistry.StrictJSON, Status: 201, RejectUnknownQuery: true, Errors: errorWriter(), Inputs: []httpregistry.Input{
 		{Source: "path", Name: "id", Field: "ID"}, {Source: "query", Name: "limit", Field: "Limit"}, {Source: "query", Name: "tag", Field: "Tags"}, {Source: "body", Name: "note", Field: "Note"}, {Source: "body", Name: "fields", Field: "Fields"},
 	}})
 	r := registryFor(ep, "/items/{id}")
@@ -92,10 +97,10 @@ func TestStrictBindingRejectsAmbiguityBeforeInvocation(t *testing.T) {
 	}
 	calls := 0
 	op := operation[params, bool]{call: func(context.Context, string, params) (bool, error) { calls++; return true, nil }}
-	ep := httpregistry.Bind(op, "", httpregistry.Binding{JSON: httpregistry.StrictJSON, Status: 200, MaxBodyBytes: 128, RejectUnknownQuery: true, Errors: errorWriter(), Inputs: []httpregistry.Input{
+	ep := httpregistry.Bind(op, "", httpregistry.Binding{JSON: httpregistry.StrictJSON, Status: 200, RejectUnknownQuery: true, Errors: errorWriter(), Inputs: []httpregistry.Input{
 		{Source: "path", Name: "id", Field: "ID"}, {Source: "query", Name: "limit", Field: "Limit"}, {Source: "body", Name: "fields", Field: "Fields"},
 	}})
-	h := registryFor(ep, "/items/{id}").Handler()
+	h := limitedRegistryFor(ep, "/items/{id}", 128).Handler()
 	for _, tc := range []struct {
 		name, query, body string
 		status            int
@@ -173,7 +178,6 @@ func TestInvalidBindings(t *testing.T) {
 		{"no-policy", func(b *httpregistry.Binding) { b.JSON = "" }},
 		{"unsupported-policy", func(b *httpregistry.Binding) { b.JSON = "legacy-single-decode" }},
 		{"no-errors", func(b *httpregistry.Binding) { b.Errors = httpregistry.ErrorWriter{} }},
-		{"negative-limit", func(b *httpregistry.Binding) { b.MaxBodyBytes = -1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) { b := base; tc.edit(&b); require.Panics(t, func() { httpregistry.Bind(op, "", b) }) })
 	}
@@ -202,8 +206,8 @@ func TestStrictBodyLimitIncludesTrailingWhitespace(t *testing.T) {
 		t.Fatal("operation must not run")
 		return false, nil
 	}}
-	ep := httpregistry.Bind(op, "", httpregistry.Binding{JSON: httpregistry.StrictJSON, Status: 200, Errors: errorWriter(), MaxBodyBytes: 16})
-	require.Equal(t, 413, request(registryFor(ep, "/").Handler(), "POST", "/", "{}"+strings.Repeat(" ", 32)).Code)
+	ep := httpregistry.Bind(op, "", httpregistry.Binding{JSON: httpregistry.StrictJSON, Status: 200, Errors: errorWriter()})
+	require.Equal(t, 413, request(limitedRegistryFor(ep, "/", 16).Handler(), "POST", "/", "{}"+strings.Repeat(" ", 32)).Code)
 }
 
 type customJSONParams struct{}

@@ -13,8 +13,8 @@ Applications own their dependencies, metadata, and policy semantics.
   `Catalog` finds each call's dispatcher through its dependencies, so its
   actions bind to the HTTP and MCP registries without an application wrapper.
 - `github.com/jackc/manifest/httpregistry`: HTTP routing, metadata compilation,
-  typed operation bindings, and inventories derived from the same declarations
-  that serve requests. See the [HTTP registry contract](httpregistry/README.md).
+  per-endpoint request body limits, typed operation bindings, and inventories
+  derived from the same declarations that serve requests. See the [HTTP registry contract](httpregistry/README.md).
 - `github.com/jackc/manifest/mcpregistry`: explicit MCP tool registration, typed
   and raw operation bindings, context policies, and an inventory of those same
   declarations. See the [MCP registry contract](mcpregistry/README.md).

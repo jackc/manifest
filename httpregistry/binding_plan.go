@@ -118,14 +118,8 @@ func validateBindingOptions(spec Binding) {
 	if (spec.Encoder.Name == "") != (spec.Encoder.Encode == nil) {
 		panic("httpregistry: encoder name and function are required together")
 	}
-	if spec.MaxBodyBytes < 0 {
-		panic("httpregistry: negative body limit")
-	}
 	if spec.JSON != NoJSON && spec.JSON != StrictJSON {
 		panic("httpregistry: explicit JSON policy is required")
-	}
-	if spec.JSON == NoJSON && spec.MaxBodyBytes != 0 {
-		panic("httpregistry: body limits require JSON input")
 	}
 	if spec.JSON != NoJSON && spec.RejectUnexpectedBody {
 		panic("httpregistry: unexpected-body policy only applies without JSON input")
@@ -220,7 +214,6 @@ func (plan *bindingPlan) describe(actionName, actionDescription string) BindingD
 		Inputs:               plan.spec.Inputs,
 		Zero:                 plan.spec.Zero,
 		JSON:                 plan.spec.JSON,
-		MaxBodyBytes:         plan.spec.MaxBodyBytes,
 		RejectUnknownQuery:   plan.spec.RejectUnknownQuery,
 		RejectUnexpectedBody: plan.spec.RejectUnexpectedBody,
 		Status:               plan.spec.Status,

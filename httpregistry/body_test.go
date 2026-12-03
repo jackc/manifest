@@ -24,7 +24,7 @@ func TestDecodeJSONBodyMatchesBinding(t *testing.T) {
 	const limit = 64
 	op := operation[bodyParams, bool]{call: func(context.Context, string, bodyParams) (bool, error) { return true, nil }}
 	inputs, zero := httpregistry.FieldInputs[bodyParams]("body")
-	bound := registryFor(httpregistry.Bind(op, "", httpregistry.Binding{JSON: httpregistry.StrictJSON, MaxBodyBytes: limit, Status: 200, Errors: errorWriter(), Inputs: inputs, Zero: zero}), "/").Handler()
+	bound := limitedRegistryFor(httpregistry.Bind(op, "", httpregistry.Binding{JSON: httpregistry.StrictJSON, Status: 200, Errors: errorWriter(), Inputs: inputs, Zero: zero}), "/", limit).Handler()
 	custom := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var p bodyParams
 		if err := httpregistry.DecodeJSONBody(w, r, &p, limit); err != nil {

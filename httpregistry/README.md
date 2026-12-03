@@ -48,7 +48,7 @@ mount boundaries, invalid stages, and late registration are rejected. A named
 Disabled declarations remain in the inventory, with their prospective stages.
 
 Requests that match no enabled endpoint get the router's plain 404, or 405
-with an `Allow` header, unless `SetUnmatched(Unmatched{Name, Handle})` names
+with an `Allow` header, unless `SetUnmatched(Unmatched{Name, Handle, MaxBodyBytes})` names
 an application handler, once and before `Handler()`. It receives the methods
 enabled at the request's path: none for an unknown path, otherwise the method
 is unsupported. Methods the router does not know, such as `PROPFIND`, are
@@ -72,6 +72,20 @@ overlapping endpoint/mount boundaries, including a `{name...}` endpoint above a
 mount, are not supported in this first version. Router replacement should
 preserve or explicitly revise this contract.
 
+## Request body limits
+
+`MaxBodyBytes` on a `Spec` or on `Unmatched` caps the request body of that
+endpoint, mount, or unmatched handler. Zero means no limit, and a negative
+limit panics. The compiler, the installed handler, and the inventory all see
+the declared value.
+
+For a positive limit, the registry wraps the body in `http.MaxBytesReader`
+before the endpoint's stages run, so stages, custom handlers, mounts, and
+bindings are all bounded. Zero installs no wrapper.
+Global stages run before routing and are not. Reading past the limit fails
+with `*http.MaxBytesError`; a handler that never reads the body is unaffected.
+A binding reports that error as an `InputError`.
+
 ## Typed bindings
 
 `Bind(operation, dependencies, Binding{...})` accepts a structural operation
@@ -87,7 +101,8 @@ A binding declares:
 - Each path, query, or JSON-body source and its exported parameter field:
   top-level, or promoted from an embedded struct.
 - Fields intentionally left at zero via `Zero`; every field must be accounted for.
-- JSON decoding policy, optional byte limit, and unused-query/body behavior.
+- JSON decoding policy and unused-query/body behavior. The body limit belongs
+  to the endpoint's `Spec`, not the binding.
 - Success status, an optional named result encoder, and an
   application-supplied named error writer.
 
@@ -137,9 +152,8 @@ therefore rejected. Top-level `null` is rejected; omitted or null body fields
 retain JSON v2's normal decoding behavior and operation validation still applies.
 `NoJSON` reads no body unless unexpected-body rejection is requested.
 
-A positive `MaxBodyBytes` bounds the complete JSON request body before invocation,
-including trailing whitespace. Zero means no binding-level limit, not proof
-that no limit exists elsewhere. No content-type
+`StrictJSON` reads the complete body, including trailing whitespace, under the
+endpoint's body limit before invocation. No content-type
 requirement is introduced. Unknown query parameters and unexpected read-route
 bodies are ignored by default.
 
@@ -157,9 +171,9 @@ errors belong in custom handlers.
 A custom handler that decodes its own parameters can accept exactly what a
 binding would. `DecodeJSONBody(w, r, dst, maxBytes, options...)` applies
 `StrictJSON`'s rules with the same code a binding uses: it reads the complete
-body under a positive `maxBytes` (zero means no limit; a negative limit
-panics), requires one JSON object, and decodes with `encoding/json/v2` and
-`RejectUnknownMembers`. Extra `json.Options` follow the strict defaults and so
+body under a positive `maxBytes` (zero adds no limit beyond the endpoint's own,
+which the registry has already applied; a negative limit panics), requires one
+JSON object, and decodes with `encoding/json/v2` and `RejectUnknownMembers`. Extra `json.Options` follow the strict defaults and so
 can relax them, as a protocol whose documents may carry extension members
 needs with `json.RejectUnknownMembers(false)`; the body must still be an
 object. `RejectBody(r)` refuses any request body, as `RejectUnexpectedBody`
@@ -172,8 +186,9 @@ described only as custom: the inventory does not see which rules it applies.
 
 `Inventory()` returns a versioned snapshot sorted by path and method. Each entry
 contains full metadata, activation, effective ordered stages, target kind,
-executable binding details where available, and explicit inspection gaps.
-When an unmatched handler is set, `unmatched` gives its name and stages.
+executable binding details where available, explicit inspection gaps, and its
+body limit. When an unmatched handler is set, `unmatched` gives its
+name, stages, and body limit.
 
 The registry establishes installed dispatch and wrapper construction. A binding
 establishes parameter mapping and its direct operation handle. Wrapper names,

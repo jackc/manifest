@@ -70,7 +70,8 @@ func (plan *bindingPlan) decodeBody(w http.ResponseWriter, r *http.Request, para
 		return nil
 	}
 	body := reflect.New(plan.bodyType)
-	if err := decodeJSONObject(w, r, body.Interface(), plan.spec.MaxBodyBytes); err != nil {
+	// The registry has already capped the body at the endpoint's limit.
+	if err := decodeJSONObject(w, r, body.Interface(), 0); err != nil {
 		return err
 	}
 	for bodyField, parameterField := range plan.bodyDestinations {
@@ -82,8 +83,8 @@ func (plan *bindingPlan) decodeBody(w http.ResponseWriter, r *http.Request, para
 // DecodeJSONBody decodes a request body into dst by StrictJSON's rules, so
 // a custom handler accepts exactly what a binding would: one JSON object,
 // read in full, with no unknown members. A positive maxBytes bounds the
-// body as MaxBodyBytes does; zero means no limit, and a negative limit
-// panics. options follow the strict defaults and so can relax them, such
+// body; zero adds no limit beyond the endpoint's Spec.MaxBodyBytes, which
+// the registry has already applied, and a negative limit panics. options follow the strict defaults and so can relax them, such
 // as json.RejectUnknownMembers(false) for a protocol whose documents may
 // carry extensions; the body must still be an object.
 //

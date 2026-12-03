@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -346,4 +347,92 @@ func TestMatchedPath(t *testing.T) {
 	// A stage's refusal still names the route; unmatched requests name none.
 	require.Equal(t, []string{"/items/{id}", "/private", "/files/{name...}", "/protocol", "", ""}, matched)
 	require.Empty(t, httpregistry.MatchedPath(httptest.NewRequest("GET", "/items/1", nil)))
+}
+
+func TestBodyLimits(t *testing.T) {
+	// readBody answers 413 for *http.MaxBytesError and echoes the length otherwise.
+	readHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		var size *http.MaxBytesError
+		if errors.As(err, &size) {
+			w.WriteHeader(413)
+			return
+		}
+		fmt.Fprint(w, len(data))
+	})
+	readBody := httpregistry.Custom(readHandler)
+	var compiled []int64
+	r := httpregistry.New(func(spec httpregistry.Spec[metadata]) ([]httpregistry.Stage, error) {
+		compiled = append(compiled, spec.MaxBodyBytes)
+		return nil, nil
+	})
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/small", MaxBodyBytes: 8}, readBody)
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/unlimited"}, readBody)
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/off", MaxBodyBytes: 4, When: &httpregistry.Condition{Name: "off"}}, readBody)
+	r.Mount(httpregistry.Spec[metadata]{Path: "/protocol", MaxBodyBytes: 8}, readBody)
+	r.SetUnmatched(httpregistry.Unmatched{Name: "unmatched", Handle: func(w http.ResponseWriter, req *http.Request, _ []string) {
+		readHandler(w, req)
+	}, MaxBodyBytes: 8})
+	// The compiler sees each declaration's limit.
+	require.Equal(t, []int64{8, 0, 4, 8}, compiled)
+	h := r.Handler()
+	for _, tc := range []struct {
+		path string
+		size int
+		want string
+	}{
+		{"/small", 8, "8"}, {"/small", 9, ""},
+		{"/unlimited", 4096, "4096"},
+		{"/protocol/inner", 8, "8"}, {"/protocol/inner", 9, ""},
+		{"/missing", 8, "8"}, {"/missing", 9, ""},
+	} {
+		w := request(h, "POST", tc.path, strings.Repeat("x", tc.size))
+		if tc.want == "" {
+			require.Equal(t, 413, w.Code, "%s %d", tc.path, tc.size)
+		} else {
+			require.Equal(t, tc.want, w.Body.String(), "%s %d", tc.path, tc.size)
+		}
+	}
+
+	// Every entry reports its own limit, disabled ones included.
+	inv := r.Inventory()
+	got := map[string]int64{}
+	for _, e := range inv.Endpoints {
+		got[e.Path] = e.MaxBodyBytes
+	}
+	require.Equal(t, map[string]int64{"/small": 8, "/unlimited": 0, "/off": 4, "/protocol": 8}, got)
+	require.Equal(t, int64(8), inv.Unmatched.MaxBodyBytes)
+	data, err := json.Marshal(inv)
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"schema_version":2`)
+	require.Contains(t, string(data), `"max_body_bytes":8`)
+	require.Contains(t, string(data), `"max_body_bytes":0`)
+}
+
+func TestBodyLimitWrapsEndpointStages(t *testing.T) {
+	// Endpoint stages run inside the limit, so a stage that reads the body is capped too.
+	r := httpregistry.New(func(httpregistry.Spec[metadata]) ([]httpregistry.Stage, error) {
+		return []httpregistry.Stage{{Name: "read", Wrap: func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if _, err := io.ReadAll(req.Body); err != nil {
+					w.WriteHeader(413)
+					return
+				}
+				next.ServeHTTP(w, req)
+			})
+		}}}, nil
+	})
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/", MaxBodyBytes: 4}, httpregistry.Custom(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})))
+	require.Equal(t, 413, request(r.Handler(), "POST", "/", "12345").Code)
+	require.Equal(t, 200, request(r.Handler(), "POST", "/", "1234").Code)
+}
+
+func TestBodyLimitDeclarations(t *testing.T) {
+	ok := httpregistry.Custom(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	require.PanicsWithValue(t, "httpregistry: negative body limit", func() {
+		httpregistry.New(compiler).Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/", MaxBodyBytes: -1}, ok)
+	})
+	require.PanicsWithValue(t, "httpregistry: negative body limit", func() {
+		httpregistry.New(compiler).SetUnmatched(httpregistry.Unmatched{Name: "x", Handle: func(http.ResponseWriter, *http.Request, []string) {}, MaxBodyBytes: -1})
+	})
 }

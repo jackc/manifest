@@ -34,6 +34,9 @@ type Spec[M any] struct {
 	Path     string     `json:"path"`
 	Metadata M          `json:"metadata"`
 	When     *Condition `json:"when,omitzero"`
+	// MaxBodyBytes caps the request body before any endpoint stage runs.
+	// Zero means no limit; a negative limit panics.
+	MaxBodyBytes int64 `json:"max_body_bytes"`
 }
 
 type Description struct {
@@ -58,8 +61,9 @@ type Inventory[M any] struct {
 // UnmatchedEntry describes the named handler for requests that match no
 // enabled endpoint and the global stages that wrap it.
 type UnmatchedEntry struct {
-	Name   string   `json:"name"`
-	Stages []string `json:"stages"`
+	Name         string   `json:"name"`
+	Stages       []string `json:"stages"`
+	MaxBodyBytes int64    `json:"max_body_bytes"`
 }
 
 // Unmatched answers requests that match no enabled endpoint. Allowed lists
@@ -71,6 +75,8 @@ type UnmatchedEntry struct {
 type Unmatched struct {
 	Name   string
 	Handle func(w http.ResponseWriter, r *http.Request, allowed []string)
+	// MaxBodyBytes caps the body Handle can read, as Spec.MaxBodyBytes does.
+	MaxBodyBytes int64
 }
 
 // Endpoint is constructed by Custom, CustomFactory, or Bind. Its executable and
@@ -186,6 +192,7 @@ func (r *Registry[M]) register(spec Spec[M], ep Endpoint, mount bool) {
 		}
 		spec.When = &c
 	}
+	validateBodyLimit(spec.MaxBodyBytes)
 	stages, err := r.compiler(spec)
 	if err != nil {
 		panic(fmt.Sprintf("httpregistry: %s %s: %v", spec.Method, spec.Path, err))
@@ -201,7 +208,7 @@ func (r *Registry[M]) register(spec Spec[M], ep Endpoint, mount bool) {
 		if handler == nil {
 			panic("httpregistry: handler factory returned nil")
 		}
-		h := wrap(handler, stages)
+		h := limitBody(spec.MaxBodyBytes, wrap(handler, stages))
 		if rest != "" {
 			// The router names a trailing wildcard "*". Alias it before any
 			// stage runs, so PathParam reads every placeholder by its name.
@@ -239,6 +246,7 @@ func (r *Registry[M]) SetUnmatched(u Unmatched) {
 	if r.unmatched.Handle != nil {
 		panic("httpregistry: unmatched handler is already set")
 	}
+	validateBodyLimit(u.MaxBodyBytes)
 	r.unmatched = u
 }
 
@@ -247,7 +255,9 @@ func (r *Registry[M]) Handler() http.Handler {
 	if r.handler == nil {
 		if handle := r.unmatched.Handle; handle != nil {
 			mux := r.mux
-			reply := func(w http.ResponseWriter, req *http.Request) { handle(w, req, allowedMethods(mux, req)) }
+			reply := limitBody(r.unmatched.MaxBodyBytes, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				handle(w, req, allowedMethods(mux, req))
+			})).ServeHTTP
 			// The router sends unknown methods to its 405 handler even when
 			// no endpoint has the path; allowed then tells the cases apart.
 			mux.NotFound(reply)
@@ -333,9 +343,9 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		}
 		return strings.Compare(a.Method, b.Method)
 	})
-	inventory := Inventory[M]{SchemaVersion: 1, Endpoints: entries}
+	inventory := Inventory[M]{SchemaVersion: 2, Endpoints: entries}
 	if r.unmatched.Handle != nil {
-		inventory.Unmatched = &UnmatchedEntry{Name: r.unmatched.Name, Stages: stageNames(r.global)}
+		inventory.Unmatched = &UnmatchedEntry{Name: r.unmatched.Name, Stages: stageNames(r.global), MaxBodyBytes: r.unmatched.MaxBodyBytes}
 	}
 	return inventory
 }
@@ -350,6 +360,26 @@ func restAlias(name string, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// limitBody caps what the handler and its stages can read. Reading past the
+// limit fails with *http.MaxBytesError; a handler that never reads is unaffected.
+func limitBody(limit int64, next http.Handler) http.Handler {
+	if limit == 0 {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func validateBodyLimit(limit int64) {
+	if limit < 0 {
+		panic("httpregistry: negative body limit")
+	}
 }
 
 func wrap(h http.Handler, stages []Stage) http.Handler {
