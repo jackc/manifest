@@ -23,9 +23,18 @@ Applications own their dependencies, metadata, and policy semantics.
   limits) around an application's token verifier, and the SDK handler options
   it makes safe. See the [MCP over HTTP contract](mcphttp/README.md).
 
-The packages are independent. HTTP and MCP bindings accept structural operation
-interfaces, so applications can adapt their action pipeline without coupling
-either registry to a particular catalog or application host.
+The packages are independent by default. HTTP and MCP bindings accept
+structural operation interfaces, so applications can adapt their action
+pipeline without coupling either registry to a particular catalog or
+application host. Where one package needs a value another provides, such as a
+matched route, it takes a callback, and the application connects the two.
+
+Independence is a default, not an absolute. A package may import another
+Manifest package when its developer approves it because the alternative would
+make the interface or architecture worse. Each package's architecture test
+calls `internal/archtest.CheckImports`, which rejects any Manifest import not
+listed as an exception. Each exception records its reason, and an unused one
+fails the test, so the list stays accurate. No package has one today.
 
 Inspectable declarations establish wiring and parameter mappings. Behavioral
 tests provide evidence that application handlers and policies implement their
