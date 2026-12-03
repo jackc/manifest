@@ -46,6 +46,12 @@ type RequestRecord struct {
 	// returned: a streaming endpoint, a Flush, or a buffered response that
 	// outgrew Config.ResponseBufferBytes.
 	Streamed bool
+	// Encoding is the Content-Encoding the registry applied, such as
+	// "gzip", or "" when it sent the body as written.
+	Encoding string
+	// UncompressedBytes is the body size before Encoding; it equals Bytes
+	// when Encoding is "".
+	UncompressedBytes int64
 	// Panic is the recovered value, or nil. Stack is set for every panic
 	// except http.ErrAbortHandler.
 	Panic any
@@ -169,18 +175,20 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 			}
 			st.mu.Lock()
 			rec := RequestRecord{
-				Request:  req,
-				ID:       id,
-				Route:    st.matched,
-				Status:   status,
-				Bytes:    rw.bytes,
-				Duration: time.Since(start),
-				Hijacked: rw.hijacked,
-				Streamed: rw.streamed,
-				Panic:    p,
-				Stack:    stack,
-				Err:      st.err,
-				Attrs:    st.attrs,
+				Request:           req,
+				ID:                id,
+				Route:             st.matched,
+				Status:            status,
+				Bytes:             rw.bytes,
+				Duration:          time.Since(start),
+				Hijacked:          rw.hijacked,
+				Streamed:          rw.streamed,
+				Encoding:          rw.encoding,
+				UncompressedBytes: rw.uncompressedBytes(),
+				Panic:             p,
+				Stack:             stack,
+				Err:               st.err,
+				Attrs:             st.attrs,
 			}
 			st.mu.Unlock()
 			switch {

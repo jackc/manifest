@@ -31,6 +31,10 @@ type responseWriter struct {
 	streamed bool
 	hijacked bool
 	bytes    int64 // body bytes written to the wrapped writer
+	// encoding is the Content-Encoding the registry applied, and
+	// uncompressed the body's size before it.
+	encoding     string
+	uncompressed int64
 }
 
 var errHijackBuffered = errors.New("httpregistry: cannot hijack after writing a buffered response")
@@ -140,21 +144,37 @@ func (w *responseWriter) send(final bool) error {
 	h := w.Header()
 	policy := w.policy()
 	policy.applyCacheControl(h)
+	mayCompress := policy.Compress.Mode == CompressGzip && policy.Buffer == Buffered
+	if mayCompress {
+		// Every response of an endpoint that compresses varies on
+		// Accept-Encoding, including those it happens not to compress.
+		addVary(h, "Accept-Encoding")
+	}
 	if final {
 		// A handler may write nothing for HEAD, leaving the length and
 		// content of the GET response unknown.
 		headEmpty := w.req.Method == http.MethodHead && w.buf.Len() == 0
+		gzipped := mayCompress && w.compressible(h)
 		if w.status == http.StatusOK && (w.req.Method == http.MethodGet || w.req.Method == http.MethodHead) {
 			if policy.ETag == ETagContent && !headEmpty && h.Get("ETag") == "" {
 				h.Set("ETag", contentETag(w.buf.Bytes()))
 			}
-			if inm := w.req.Header.Values("If-None-Match"); len(inm) > 0 && noneMatchFails(inm, h.Get("ETag")) {
+			etag := h.Get("ETag")
+			if gzipped && etag != "" {
+				// A strong ETag names exact bytes, so the gzipped body
+				// gets its own.
+				h.Set("ETag", gzipETag(etag))
+			}
+			if inm := w.req.Header.Values("If-None-Match"); len(inm) > 0 && noneMatchFails(inm, etag, mayCompress) {
 				w.status = http.StatusNotModified
 				w.buf = bytes.Buffer{}
 				notModifiedHeaders(h)
+				gzipped = false
 			}
 		}
-		if h.Get("Content-Length") == "" && bodyAllowed(w.status) && !headEmpty {
+		if gzipped {
+			w.gzip(h, policy.Compress.Level)
+		} else if h.Get("Content-Length") == "" && bodyAllowed(w.status) && !headEmpty {
 			h.Set("Content-Length", strconv.Itoa(w.buf.Len()))
 		}
 	} else {
@@ -169,6 +189,13 @@ func (w *responseWriter) send(final bool) error {
 	w.bytes += int64(n)
 	w.buf = bytes.Buffer{}
 	return err
+}
+
+func (w *responseWriter) uncompressedBytes() int64 {
+	if w.encoding == "" {
+		return w.bytes
+	}
+	return w.uncompressed
 }
 
 // finish sends a buffered response once the handler has returned.

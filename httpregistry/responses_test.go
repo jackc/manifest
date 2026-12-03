@@ -1,11 +1,15 @@
 package httpregistry_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/json/v2"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -203,10 +207,11 @@ func TestResponsePolicyResolution(t *testing.T) {
 	inv := r.Inventory()
 
 	noStore := httpregistry.CacheControl{Mode: httpregistry.CacheFixed, Value: "no-store"}
-	require.Equal(t, httpregistry.ResponsePolicy{Buffer: httpregistry.Buffered, CacheControl: noStore, ETag: httpregistry.ETagContent}, inv.DefaultResponse,
+	gzip6 := httpregistry.Compression{Mode: httpregistry.CompressGzip, Level: 6}
+	require.Equal(t, httpregistry.ResponsePolicy{Buffer: httpregistry.Buffered, CacheControl: noStore, ETag: httpregistry.ETagContent, Compress: gzip6}, inv.DefaultResponse,
 		"Config fields left zero take the library defaults")
 	require.Equal(t, inv.DefaultResponse, inv.Endpoints[0].Response)
-	require.Equal(t, httpregistry.ResponsePolicy{Buffer: httpregistry.Streaming, CacheControl: noStore, ETag: httpregistry.ETagContent}, inv.Endpoints[1].Response,
+	require.Equal(t, httpregistry.ResponsePolicy{Buffer: httpregistry.Streaming, CacheControl: noStore, ETag: httpregistry.ETagContent, Compress: gzip6}, inv.Endpoints[1].Response,
 		"fields are inherited one by one")
 	require.EqualValues(t, 1<<20, inv.ResponseBufferBytes)
 
@@ -215,6 +220,7 @@ func TestResponsePolicyResolution(t *testing.T) {
 		Buffer:       httpregistry.Buffered,
 		CacheControl: httpregistry.CacheControl{Mode: httpregistry.CacheDefault, Value: "private, no-cache"},
 		ETag:         httpregistry.ETagContent,
+		Compress:     httpregistry.Compression{Mode: httpregistry.CompressGzip, Level: 6},
 	}, zero.DefaultResponse)
 }
 
@@ -222,6 +228,11 @@ func TestResponsePolicyValidation(t *testing.T) {
 	for policy, msg := range map[httpregistry.ResponsePolicy]string{
 		{Buffer: "eventually"}: `httpregistry: unknown buffer mode "eventually"`,
 		{ETag: "maybe"}:        `httpregistry: unknown etag mode "maybe"`,
+		{Compress: httpregistry.Compression{Mode: "zip"}}:                                      `httpregistry: unknown compress mode "zip"`,
+		{Compress: httpregistry.Compression{Mode: httpregistry.CompressGzip, Level: 10}}:       "httpregistry: gzip level 10 is outside 1 to 9",
+		{Compress: httpregistry.Compression{Mode: httpregistry.CompressGzip, Level: -1}}:       "httpregistry: gzip level -1 is outside 1 to 9",
+		{Compress: httpregistry.Compression{Level: 4}}:                                         "httpregistry: compression level requires a mode",
+		{Compress: httpregistry.Compression{Mode: httpregistry.CompressOff, Level: 1}}:         "httpregistry: compress mode off takes no level",
 		{CacheControl: httpregistry.CacheControl{Mode: "sometimes", Value: "x"}}:               `httpregistry: unknown cache control mode "sometimes"`,
 		{CacheControl: httpregistry.CacheControl{Mode: httpregistry.CacheFixed}}:               "httpregistry: cache control mode fixed requires a value",
 		{CacheControl: httpregistry.CacheControl{Mode: httpregistry.CacheDefault}}:             "httpregistry: cache control mode default requires a value",
@@ -363,5 +374,276 @@ func TestHandlerETag(t *testing.T) {
 		req := httptest.NewRequest("GET", "/", nil)
 		req.Header.Set("If-None-Match", `"v7"`)
 		require.Equal(t, 304, serve(h, req).Code, "%s: weak comparison", mode)
+	}
+}
+
+var jsonBody = `{"items":[` + strings.Repeat(`"abcdefgh",`, 200) + `"end"]}`
+
+func jsonHandler(rw http.ResponseWriter, r *http.Request) {
+	rw.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(rw, jsonBody)
+}
+
+func gunzip(t *testing.T, b []byte) string {
+	t.Helper()
+	zr, err := gzip.NewReader(bytes.NewReader(b))
+	require.NoError(t, err)
+	out, err := io.ReadAll(zr)
+	require.NoError(t, err)
+	return string(out)
+}
+
+func gzipRequest(method string) *http.Request {
+	req := httptest.NewRequest(method, "/", nil)
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br")
+	return req
+}
+
+func TestGzip(t *testing.T) {
+	var cfg httpregistry.Config
+	rec := capture(&cfg)
+	h := registryWith(cfg, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Length", strconv.Itoa(len(jsonBody)))
+		rw.Header().Set("Accept-Ranges", "bytes")
+		jsonHandler(rw, r)
+	})
+
+	plain := serve(h, httptest.NewRequest("GET", "/", nil))
+	require.Equal(t, jsonBody, plain.Body.String())
+	require.Empty(t, plain.Header().Get("Content-Encoding"))
+	require.Equal(t, "Accept-Encoding", plain.Header().Get("Vary"), "an uncompressed response still varies")
+	require.Equal(t, "bytes", plain.Header().Get("Accept-Ranges"))
+	require.Empty(t, rec.Encoding)
+	require.EqualValues(t, len(jsonBody), rec.UncompressedBytes)
+	etag := plain.Header().Get("ETag")
+
+	w := serve(h, gzipRequest("GET"))
+	require.Equal(t, "gzip", w.Header().Get("Content-Encoding"))
+	require.Equal(t, "application/json", w.Header().Get("Content-Type"))
+	require.Equal(t, strconv.Itoa(w.Body.Len()), w.Header().Get("Content-Length"), "the handler's length is replaced")
+	require.Less(t, w.Body.Len(), len(jsonBody))
+	require.Equal(t, jsonBody, gunzip(t, w.Body.Bytes()))
+	require.Equal(t, []string{"Accept-Encoding"}, w.Header().Values("Vary"))
+	require.Empty(t, w.Header().Get("Accept-Ranges"))
+	gzETag := strings.TrimSuffix(etag, `"`) + `-gzip"`
+	require.Equal(t, gzETag, w.Header().Get("ETag"))
+	require.Equal(t, "gzip", rec.Encoding)
+	require.EqualValues(t, w.Body.Len(), rec.Bytes)
+	require.EqualValues(t, len(jsonBody), rec.UncompressedBytes)
+
+	// Either form of the ETag revalidates, and the 304 names the form the
+	// client would have received.
+	for _, tc := range []struct {
+		inm      string
+		gzip     bool
+		wantETag string
+	}{{etag, true, gzETag}, {gzETag, true, gzETag}, {etag, false, etag}, {gzETag, false, etag}} {
+		req := httptest.NewRequest("GET", "/", nil)
+		if tc.gzip {
+			req = gzipRequest("GET")
+		}
+		req.Header.Set("If-None-Match", tc.inm)
+		w := serve(h, req)
+		require.Equal(t, 304, w.Code, tc)
+		require.Empty(t, w.Body.Bytes(), tc)
+		require.Empty(t, w.Header().Get("Content-Encoding"), tc)
+		require.Equal(t, tc.wantETag, w.Header().Get("ETag"), tc)
+		require.Equal(t, "Accept-Encoding", w.Header().Get("Vary"), tc)
+		require.Empty(t, rec.Encoding, tc)
+	}
+
+	// HEAD gets the GET's headers.
+	head := serve(h, gzipRequest("HEAD"))
+	require.Equal(t, "gzip", head.Header().Get("Content-Encoding"))
+	require.Equal(t, w.Header().Get("Content-Length"), head.Header().Get("Content-Length"))
+	require.Equal(t, gzETag, head.Header().Get("ETag"))
+}
+
+func TestGzipETagForms(t *testing.T) {
+	for _, tc := range []struct{ set, want string }{
+		{`W/"v1"`, `W/"v1"`},
+		{`"v1"`, `"v1-gzip"`},
+	} {
+		h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{ETag: httpregistry.ETagHandler}, func(rw http.ResponseWriter, r *http.Request) {
+			rw.Header().Set("ETag", tc.set)
+			jsonHandler(rw, r)
+		})
+		require.Equal(t, tc.want, serve(h, gzipRequest("GET")).Header().Get("ETag"))
+	}
+	h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{ETag: httpregistry.ETagHandler}, jsonHandler)
+	_, present := serve(h, gzipRequest("GET")).Header()["Etag"]
+	require.False(t, present, "no ETag is invented")
+}
+
+func TestGzipSniffsContentType(t *testing.T) {
+	page := "<!DOCTYPE html><html><body>" + strings.Repeat("<p>hello</p>", 200) + "</body></html>"
+	h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(rw, page)
+	})
+	w := serve(h, gzipRequest("GET"))
+	require.Equal(t, "gzip", w.Header().Get("Content-Encoding"))
+	require.Equal(t, "text/html; charset=utf-8", w.Header().Get("Content-Type"), "the type describes the uncompressed body")
+	require.Equal(t, page, gunzip(t, w.Body.Bytes()))
+}
+
+func TestGzipSkipped(t *testing.T) {
+	big := strings.Repeat("a", 2048)
+	write := func(header map[string]string, status int, body string) http.HandlerFunc {
+		return func(rw http.ResponseWriter, r *http.Request) {
+			for k, v := range header {
+				rw.Header().Set(k, v)
+			}
+			rw.WriteHeader(status)
+			_, _ = io.WriteString(rw, body)
+		}
+	}
+	text := map[string]string{"Content-Type": "text/plain"}
+	for _, tc := range []struct {
+		name     string
+		policy   httpregistry.ResponsePolicy
+		accept   string
+		handler  http.HandlerFunc
+		wantVary bool
+	}{
+		{"small", httpregistry.ResponsePolicy{}, "gzip", write(text, 200, "short"), true},
+		{"1023 bytes", httpregistry.ResponsePolicy{}, "gzip", write(text, 200, big[:1023]), true},
+		{"image", httpregistry.ResponsePolicy{}, "gzip", write(map[string]string{"Content-Type": "image/png"}, 200, big), true},
+		{"bad type", httpregistry.ResponsePolicy{}, "gzip", write(map[string]string{"Content-Type": "text/"}, 200, big), true},
+		{"already encoded", httpregistry.ResponsePolicy{}, "gzip", write(map[string]string{"Content-Type": "text/plain", "Content-Encoding": "br"}, 200, big), true},
+		{"partial", httpregistry.ResponsePolicy{}, "gzip", write(text, 206, big), true},
+		{"content range", httpregistry.ResponsePolicy{}, "gzip", write(map[string]string{"Content-Type": "text/plain", "Content-Range": "bytes 0-2047/4096"}, 200, big), true},
+		{"no content", httpregistry.ResponsePolicy{}, "gzip", write(text, 204, ""), true},
+		{"not accepted", httpregistry.ResponsePolicy{}, "br", write(text, 200, big), true},
+		{"gzip q=0", httpregistry.ResponsePolicy{}, "gzip;q=0, *", write(text, 200, big), true},
+		{"star q=0", httpregistry.ResponsePolicy{}, "*;q=0", write(text, 200, big), true},
+		{"bad q", httpregistry.ResponsePolicy{}, "gzip;q=lots", write(text, 200, big), true},
+		{"off", httpregistry.ResponsePolicy{Compress: httpregistry.Compression{Mode: httpregistry.CompressOff}}, "gzip", write(text, 200, big), false},
+		{"streaming", httpregistry.ResponsePolicy{Buffer: httpregistry.Streaming}, "gzip", write(text, 200, big), false},
+		{"flushed", httpregistry.ResponsePolicy{}, "gzip", func(rw http.ResponseWriter, r *http.Request) {
+			rw.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(rw, big)
+			rw.(http.Flusher).Flush()
+		}, true},
+	} {
+		var cfg httpregistry.Config
+		rec := capture(&cfg)
+		req := httptest.NewRequest("GET", "/", nil)
+		req.Header.Set("Accept-Encoding", tc.accept)
+		w := serve(registryWith(cfg, tc.policy, tc.handler), req)
+		require.NotEqual(t, "gzip", w.Header().Get("Content-Encoding"), tc.name)
+		require.NotEqual(t, "gzip", rec.Encoding, tc.name)
+		require.Equal(t, tc.wantVary, w.Header().Get("Vary") == "Accept-Encoding", tc.name)
+	}
+}
+
+func TestAcceptEncoding(t *testing.T) {
+	for _, accept := range [][]string{
+		{"gzip"}, {"GZIP;q=0.5"}, {"x-gzip"}, {"*"}, {"br;q=1, gzip;q=0.1"},
+		{"*, gzip;q=1"}, {"br", "gzip"}, {" gzip ; Q=1 "}, {"*;q=0.5, br"}, {"gzip, x-gzip;q=0"},
+	} {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.Header["Accept-Encoding"] = accept
+		w := serve(registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, jsonHandler), req)
+		require.Equal(t, "gzip", w.Header().Get("Content-Encoding"), accept)
+	}
+	for _, accept := range [][]string{
+		{}, {""}, {"identity"}, {"gzip;q=0"}, {"gzip;q=0.0, *"}, {"*, gzip;q=0"}, {"gzip;q=0", "*"}, {"gzipx"}, {"gzip;Q=0"},
+	} {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.Header["Accept-Encoding"] = accept
+		w := serve(registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, jsonHandler), req)
+		require.Empty(t, w.Header().Get("Content-Encoding"), accept)
+	}
+}
+
+func TestVaryNotRepeated(t *testing.T) {
+	for _, vary := range []string{"accept-encoding", "Origin, Accept-Encoding", "*"} {
+		h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {
+			rw.Header().Set("Vary", vary)
+			jsonHandler(rw, r)
+		})
+		require.Equal(t, []string{vary}, serve(h, gzipRequest("GET")).Header().Values("Vary"))
+	}
+	h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Vary", "Origin")
+		jsonHandler(rw, r)
+	})
+	require.Equal(t, []string{"Origin", "Accept-Encoding"}, serve(h, gzipRequest("GET")).Header().Values("Vary"))
+}
+
+func TestGzipCompressibleTypes(t *testing.T) {
+	for ct, want := range map[string]bool{
+		"text/plain; charset=utf-8": true, "application/json": true, "application/problem+json": true,
+		"application/xml": true, "application/atom+xml": true, "image/svg+xml": true,
+		"text/javascript": true, "application/javascript": true, "application/wasm": true,
+		"image/png": false, "application/octet-stream": false, "application/zip": false, "video/mp4": false,
+	} {
+		h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {
+			rw.Header().Set("Content-Type", ct)
+			_, _ = io.WriteString(rw, strings.Repeat("a", 2048))
+		})
+		require.Equal(t, want, serve(h, gzipRequest("GET")).Header().Get("Content-Encoding") == "gzip", ct)
+	}
+}
+
+func TestCompressionResolution(t *testing.T) {
+	gz := func(level int) httpregistry.Compression {
+		return httpregistry.Compression{Mode: httpregistry.CompressGzip, Level: level}
+	}
+	off := httpregistry.Compression{Mode: httpregistry.CompressOff}
+	for _, tc := range []struct {
+		name               string
+		registry, endpoint httpregistry.Compression
+		want               httpregistry.Compression
+	}{
+		{"library default", httpregistry.Compression{}, httpregistry.Compression{}, gz(6)},
+		{"registry's whole", gz(1), httpregistry.Compression{}, gz(1)},
+		{"zero level is 6, not the registry's", gz(1), httpregistry.Compression{Mode: httpregistry.CompressGzip}, gz(6)},
+		{"own level", gz(1), gz(9), gz(9)},
+		{"off below gzip", gz(1), off, off},
+		{"registry off", off, httpregistry.Compression{}, off},
+		{"gzip below off", off, httpregistry.Compression{Mode: httpregistry.CompressGzip}, gz(6)},
+		{"gzip below off with level", off, gz(3), gz(3)},
+	} {
+		r := httpregistry.New(compiler, httpregistry.Config{Response: httpregistry.ResponsePolicy{Compress: tc.registry}})
+		r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/", Response: httpregistry.ResponsePolicy{Compress: tc.endpoint}}, httpregistry.Custom(http.NotFoundHandler()))
+		require.Equal(t, tc.want, r.Inventory().Endpoints[0].Response.Compress, tc.name)
+	}
+
+	data, err := json.Marshal(httpregistry.New(compiler, httpregistry.Config{}).Inventory())
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"compress":{"mode":"gzip","level":6}`)
+	data, err = json.Marshal(httpregistry.New(compiler, httpregistry.Config{Response: httpregistry.ResponsePolicy{Compress: off}}).Inventory())
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"compress":{"mode":"off"}`)
+}
+
+func TestGzipLevel(t *testing.T) {
+	reference := func(level int) []byte {
+		var b bytes.Buffer
+		zw, err := gzip.NewWriterLevel(&b, level)
+		require.NoError(t, err)
+		_, _ = io.WriteString(zw, jsonBody)
+		require.NoError(t, zw.Close())
+		return b.Bytes()
+	}
+	require.NotEqual(t, reference(1), reference(9), "the levels must give different output for this test to mean anything")
+
+	r := httpregistry.New(compiler, httpregistry.Config{Response: httpregistry.ResponsePolicy{Compress: httpregistry.Compression{Mode: httpregistry.CompressGzip, Level: 1}}})
+	for _, level := range []int{1, 6, 9} {
+		path := "/level" + strconv.Itoa(level)
+		policy := httpregistry.ResponsePolicy{}
+		if level != 1 {
+			policy.Compress = httpregistry.Compression{Mode: httpregistry.CompressGzip, Level: level}
+		}
+		r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: path, Metadata: metadata{Public: true}, Response: policy}, httpregistry.Custom(http.HandlerFunc(jsonHandler)))
+	}
+	h := r.Handler()
+	for range 2 { // the second round reuses pooled writers
+		for _, level := range []int{1, 6, 9} {
+			req := gzipRequest("GET")
+			req.URL.Path = "/level" + strconv.Itoa(level)
+			require.Equal(t, reference(level), serve(h, req).Body.Bytes(), level)
+		}
 	}
 }
