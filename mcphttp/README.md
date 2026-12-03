@@ -45,9 +45,10 @@ Each request passes these checks in order; the first failure answers it:
    `{"error":"rate_limit_exceeded","error_description":"too many requests; retry later"}`.
    The limiter keys on the verified identity, so no header or token rotation
    resets the allowance.
-4. **Options.** `NoStore` sets `Cache-Control: no-store`. A positive
-   `MaxBodyBytes` caps the request body with `http.MaxBytesReader`; reading
-   past it fails with `*http.MaxBytesError`. Neither applies to refusals.
+4. **Options.** `NoStore` sets `Cache-Control: no-store`. It does not apply to
+   refusals. The request body limit is the endpoint's own
+   (`httpregistry.RequestPolicy.MaxBodyBytes`), applied before this
+   middleware runs.
 
 The endpoint then runs with the context `Verify` returned. JSON bodies are
 encoded with `encoding/json/v2` and end with a newline; invalid UTF-8 in an
@@ -65,7 +66,7 @@ Invalid configuration panics at construction: an `Origin` that is not a
 lowercase `http` or `https` origin as browsers serialize it (no path, trailing
 slash, query, fragment, credentials, or default port), a
 `ResourceMetadataURL` that is not an absolute `http` or `https` URL, a nil
-`Verify` or `LimitPost`, or a negative `MaxBodyBytes`. An endpoint without a
+`Verify` or `LimitPost`. An endpoint without a
 request limit must say so with a `LimitPost` that returns zero.
 `InsufficientScope(nil)` also panics.
 
@@ -91,7 +92,7 @@ importing the other.
 
 The tests cover the Origin check across methods, each challenge and its
 escaping, the scope error marker, the verified context, the nil-context wiring
-bug, which requests are counted and their `Retry-After`, both options and their
+bug, which requests are counted and their `Retry-After`, the `NoStore` option and its
 absence, every construction panic, and the handler options behind a loopback
 proxy with the SDK's server. An architecture check rejects imports of other
 Manifest packages that have no approved exception.

@@ -58,11 +58,6 @@ func config(l *limiter) mcphttp.Bearer {
 // echoUser reports the verified user and the request body it could read.
 var echoUser = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
-	var tooLarge *http.MaxBytesError
-	if errors.As(err, &tooLarge) {
-		http.Error(w, "too large", http.StatusRequestEntityTooLarge)
-		return
-	}
 	if err != nil {
 		panic(err)
 	}
@@ -259,32 +254,26 @@ func TestAuthenticatedPostsAreRateLimited(t *testing.T) {
 	require.Equal(t, http.StatusOK, serve(mcphttp.RequireBearer(cfg)(echoUser), "POST", "Bearer good", nil, "").Code)
 }
 
-func TestOptionalNoStoreAndBodyLimit(t *testing.T) {
-	const limit = 8
+func TestOptionalNoStore(t *testing.T) {
 	plain := mcphttp.RequireBearer(config(&limiter{}))(echoUser)
 	cfg := config(&limiter{})
 	cfg.NoStore = true
-	cfg.MaxBodyBytes = limit
 	guarded := mcphttp.RequireBearer(cfg)(echoUser)
 
-	large := strings.Repeat("x", limit+1)
-	w := serve(plain, "POST", "Bearer good", nil, large)
+	w := serve(plain, "POST", "Bearer good", nil, "body")
 	require.Equal(t, http.StatusOK, w.Code)
-	require.Equal(t, "good:"+large, w.Body.String())
+	require.Equal(t, "good:body", w.Body.String())
 	require.Empty(t, w.Header().Get("Cache-Control"))
 
-	w = serve(guarded, "POST", "Bearer good", nil, strings.Repeat("x", limit))
+	w = serve(guarded, "POST", "Bearer good", nil, "body")
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
-	w = serve(guarded, "POST", "Bearer good", nil, large)
-	require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
-	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 
-	// Refusals precede both options.
+	// Refusals precede the option.
 	for _, w := range []*httptest.ResponseRecorder{
-		serve(guarded, "POST", "", nil, large),
-		serve(guarded, "POST", "Bearer bad", nil, large),
-		serve(guarded, "POST", "Bearer good", http.Header{"Origin": {"https://evil.example"}}, large),
+		serve(guarded, "POST", "", nil, ""),
+		serve(guarded, "POST", "Bearer bad", nil, ""),
+		serve(guarded, "POST", "Bearer good", http.Header{"Origin": {"https://evil.example"}}, ""),
 	} {
 		require.NotEqual(t, http.StatusOK, w.Code)
 		require.Empty(t, w.Header().Get("Cache-Control"))
@@ -316,7 +305,6 @@ func TestInvalidConfigurationPanics(t *testing.T) {
 		{"unparsable metadata URL", func(b *mcphttp.Bearer) { b.ResourceMetadataURL = "https://example.com/%zz" }, "resource metadata"},
 		{"no Verify", func(b *mcphttp.Bearer) { b.Verify = nil }, "mcphttp: Verify is required"},
 		{"no LimitPost", func(b *mcphttp.Bearer) { b.LimitPost = nil }, "mcphttp: LimitPost is required"},
-		{"negative body limit", func(b *mcphttp.Bearer) { b.MaxBodyBytes = -1 }, "mcphttp: negative body limit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config(&limiter{})

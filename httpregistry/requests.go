@@ -36,11 +36,16 @@ type RequestRecord struct {
 	Route string
 	// Status is the final status sent: 200 when the handler wrote nothing,
 	// 0 when no response was sent (a hijack, or a panic that aborted the
-	// connection first).
+	// connection first). A buffered response that panicked before it was
+	// sent reports the status of the recovery response.
 	Status   int
 	Bytes    int64
 	Duration time.Duration
 	Hijacked bool
+	// Streamed is true when the response was sent before the handler
+	// returned: a streaming endpoint, a Flush, or a buffered response that
+	// outgrew Config.ResponseBufferBytes.
+	Streamed bool
 	// Panic is the recovered value, or nil. Stack is set for every panic
 	// except http.ErrAbortHandler.
 	Panic any
@@ -55,6 +60,7 @@ type requestKey struct{}
 type requestState struct {
 	id      string
 	matched string
+	policy  ResponsePolicy // the entered endpoint's, or the registry default
 	mu      sync.Mutex
 	attrs   []slog.Attr
 	err     error
@@ -126,9 +132,9 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 		// A recovered panic's response drops headers the handler set, such
 		// as a cookie from an operation that did not finish.
 		headers := w.Header().Clone()
-		st := &requestState{id: id}
+		st := &requestState{id: id, policy: cfg.Response}
 		ctx := context.WithValue(req.Context(), requestKey{}, st)
-		rw := &responseWriter{ResponseWriter: w}
+		rw := &responseWriter{ResponseWriter: w, st: st, limit: cfg.ResponseBufferBytes}
 
 		defer func() {
 			p := recover()
@@ -139,7 +145,10 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 			} else if p != nil {
 				stack = make([]byte, 16<<10)
 				stack = stack[:runtime.Stack(stack, false)]
-				if rw.status == 0 && !rw.hijacked {
+				if !rw.sent && !rw.hijacked {
+					// Nothing reached the client, so the partial response
+					// is replaced by a complete error response.
+					rw.discard()
 					h := w.Header()
 					clear(h)
 					maps.Copy(h, headers)
@@ -151,10 +160,12 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 					abort = true
 				}
 			}
-			status := rw.status
-			if status == 0 && !rw.hijacked && p == nil {
-				// net/http sends 200 for a handler that writes nothing.
-				status = http.StatusOK
+			if !abort {
+				rw.finish()
+			}
+			status := 0
+			if rw.sent {
+				status = rw.status
 			}
 			st.mu.Lock()
 			rec := RequestRecord{
@@ -165,6 +176,7 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 				Bytes:    rw.bytes,
 				Duration: time.Since(start),
 				Hijacked: rw.hijacked,
+				Streamed: rw.streamed,
 				Panic:    p,
 				Stack:    stack,
 				Err:      st.err,

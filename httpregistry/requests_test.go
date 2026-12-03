@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/jackc/manifest/httpregistry"
@@ -322,6 +323,7 @@ func TestPanicAfterResponseStartedAborts(t *testing.T) {
 	cfg, out := slogConfig(slog.LevelInfo)
 	h := serveAll(cfg, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "partial")
+		w.(http.Flusher).Flush() // sends the buffered response
 		panic("boom")
 	}))
 	w := httptest.NewRecorder()
@@ -405,6 +407,8 @@ func TestHijackedConnection(t *testing.T) {
 
 func TestPanicAfterHijackAborts(t *testing.T) {
 	cfg, out := slogConfig(slog.LevelInfo)
+	var recovered atomic.Bool
+	cfg.Recovered = func(http.ResponseWriter, *http.Request) { recovered.Store(true) }
 	done := make(chan struct{})
 	srv := httptest.NewServer(signalDone(serveAll(cfg, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, _, err := http.NewResponseController(w).Hijack()
@@ -424,6 +428,7 @@ func TestPanicAfterHijackAborts(t *testing.T) {
 	require.Equal(t, "ERROR", rec["level"])
 	require.Equal(t, "panic: boom", rec["error.message"])
 	require.Equal(t, true, rec["http.hijacked"])
+	require.False(t, recovered.Load(), "no recovery response is written to a hijacked connection")
 }
 
 func TestRequestConfigInventoryAndValidation(t *testing.T) {
