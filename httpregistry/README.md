@@ -223,6 +223,7 @@ the concrete values. Invalid values panic.
 | `RequestPolicy.MaxBodyBytes` | 1 MiB |
 | `ResponsePolicy.Buffer` | `Buffered` |
 | `ResponsePolicy.CacheControl` | `{Mode: CacheDefault, Value: "private, no-cache"}` |
+| `ResponsePolicy.ETag` | `ETagContent` |
 | `Config.ResponseBufferBytes` | 1 MiB |
 
 Responses a `ServeMux` 404 or 405 produces, and anything sent before routing,
@@ -263,6 +264,29 @@ recovered panic's response:
 
 The default, `private, no-cache`, lets a browser keep a response but makes it
 revalidate every time, and keeps shared caches from storing it.
+
+### ETags and 304 Not Modified
+
+When a buffered response is sent whole, and it is a 200 to `GET` or `HEAD`:
+
+- `ETagContent` sets a strong ETag from a SHA-256 of the body, unless the
+  handler set one. A `HEAD` whose handler wrote no body gets neither an ETag
+  nor a `Content-Length`, since nothing says what the `GET` would send.
+- `ETagHandler` uses only an ETag the handler set.
+
+In both modes, an `If-None-Match` that matches the ETag turns the response into
+a 304 with no body. The comparison is RFC 9110's weak one: it accepts lists
+over one or more field lines and `*`, and ignores `W/`. The 304 keeps `ETag`,
+`Cache-Control`, `Set-Cookie`, and other headers and drops `Content-Type`,
+`Content-Length`, `Content-Encoding`, and `Last-Modified`, as `ServeContent`
+does. The log record shows status 304 and no bytes.
+
+A content ETag saves bandwidth, not work: the handler still builds the whole
+response. A handler that knows a resource's version can set its own ETag
+(weak or strong) and check `If-None-Match` before doing the work. Streaming
+responses, responses sent early, other statuses, and other methods are left
+as the handler wrote them; `If-None-Match` on an unsafe method is not
+answered with 412, since the operation has already run by then.
 
 ## Typed bindings
 
@@ -367,7 +391,7 @@ contains full metadata, activation, effective ordered stages, target kind,
 executable binding details where available, explicit inspection gaps, and its
 resolved `request` and `response` policies. When an unmatched handler is set,
 `unmatched` gives its name, stages, and policies. At the top level,
-`default_request`, `default_response`, and `response_buffer_bytes` report the
+`default_request`, `default_response` (with its ETag mode), and `response_buffer_bytes` report the
 resolved defaults, `request_log` names `Config.Log` (absent when there is
 none), `recovered` is `default` or `custom`, and `request_id` reports
 `Config.RequestID`. The schema version is 5.
@@ -398,6 +422,7 @@ after a hijack, and without a log, custom recovery responses, the response
 writer's optional interfaces, and the request configuration in the inventory.
 Response tests cover buffering, discarding a partial body on a panic, sending
 early on a flush or a full buffer, streaming endpoints and `ReadFrom`, hijacks
-after buffering, each `Cache-Control` mode, and policy resolution and
-validation. An architecture check rejects imports of other
+after buffering, each `Cache-Control` mode, content and handler ETags,
+`If-None-Match` lists and the 304 response, the responses that get no ETag,
+and policy resolution and validation. An architecture check rejects imports of other
 Manifest packages that have no approved exception.

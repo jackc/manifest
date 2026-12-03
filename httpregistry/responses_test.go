@@ -203,10 +203,10 @@ func TestResponsePolicyResolution(t *testing.T) {
 	inv := r.Inventory()
 
 	noStore := httpregistry.CacheControl{Mode: httpregistry.CacheFixed, Value: "no-store"}
-	require.Equal(t, httpregistry.ResponsePolicy{Buffer: httpregistry.Buffered, CacheControl: noStore}, inv.DefaultResponse,
+	require.Equal(t, httpregistry.ResponsePolicy{Buffer: httpregistry.Buffered, CacheControl: noStore, ETag: httpregistry.ETagContent}, inv.DefaultResponse,
 		"Config fields left zero take the library defaults")
 	require.Equal(t, inv.DefaultResponse, inv.Endpoints[0].Response)
-	require.Equal(t, httpregistry.ResponsePolicy{Buffer: httpregistry.Streaming, CacheControl: noStore}, inv.Endpoints[1].Response,
+	require.Equal(t, httpregistry.ResponsePolicy{Buffer: httpregistry.Streaming, CacheControl: noStore, ETag: httpregistry.ETagContent}, inv.Endpoints[1].Response,
 		"fields are inherited one by one")
 	require.EqualValues(t, 1<<20, inv.ResponseBufferBytes)
 
@@ -214,12 +214,14 @@ func TestResponsePolicyResolution(t *testing.T) {
 	require.Equal(t, httpregistry.ResponsePolicy{
 		Buffer:       httpregistry.Buffered,
 		CacheControl: httpregistry.CacheControl{Mode: httpregistry.CacheDefault, Value: "private, no-cache"},
+		ETag:         httpregistry.ETagContent,
 	}, zero.DefaultResponse)
 }
 
 func TestResponsePolicyValidation(t *testing.T) {
 	for policy, msg := range map[httpregistry.ResponsePolicy]string{
 		{Buffer: "eventually"}: `httpregistry: unknown buffer mode "eventually"`,
+		{ETag: "maybe"}:        `httpregistry: unknown etag mode "maybe"`,
 		{CacheControl: httpregistry.CacheControl{Mode: "sometimes", Value: "x"}}:               `httpregistry: unknown cache control mode "sometimes"`,
 		{CacheControl: httpregistry.CacheControl{Mode: httpregistry.CacheFixed}}:               "httpregistry: cache control mode fixed requires a value",
 		{CacheControl: httpregistry.CacheControl{Mode: httpregistry.CacheDefault}}:             "httpregistry: cache control mode default requires a value",
@@ -242,4 +244,124 @@ func TestSecondStatusIgnored(t *testing.T) {
 		rw.WriteHeader(500)
 	})
 	require.Equal(t, 201, serve(h, httptest.NewRequest("GET", "/", nil)).Code)
+}
+
+func TestContentETag(t *testing.T) {
+	var cfg httpregistry.Config
+	rec := capture(&cfg)
+	h := registryWith(cfg, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Type", "application/json")
+		rw.Header().Set("Set-Cookie", "seen=yes")
+		_, _ = io.WriteString(rw, `{"n":1}`)
+	})
+	w := serve(h, httptest.NewRequest("GET", "/", nil))
+	etag := w.Header().Get("ETag")
+	require.Regexp(t, `^"[A-Za-z0-9_-]{43}"$`, etag, "a strong SHA-256 ETag")
+	require.Equal(t, etag, serve(h, httptest.NewRequest("GET", "/", nil)).Header().Get("ETag"), "the same body gives the same ETag")
+
+	for _, inm := range []string{etag, "W/" + etag, `"other", ` + etag, "*", `"a" , W/"b",` + etag} {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.Header.Set("If-None-Match", inm)
+		w := serve(h, req)
+		require.Equal(t, 304, w.Code, inm)
+		require.Empty(t, w.Body.String(), inm)
+		require.Equal(t, etag, w.Header().Get("ETag"), inm)
+		require.Equal(t, "private, no-cache", w.Header().Get("Cache-Control"), inm)
+		require.Equal(t, "seen=yes", w.Header().Get("Set-Cookie"), inm)
+		require.Empty(t, w.Header().Get("Content-Type"), inm)
+		require.Empty(t, w.Header().Get("Content-Length"), inm)
+		require.EqualValues(t, 304, rec.Status, inm)
+		require.Zero(t, rec.Bytes, inm)
+	}
+
+	// Several field lines are one list.
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Add("If-None-Match", `"other"`)
+	req.Header.Add("If-None-Match", etag)
+	require.Equal(t, 304, serve(h, req).Code)
+
+	// A malformed element ends the whole list, across field lines.
+	req = httptest.NewRequest("GET", "/", nil)
+	req.Header.Add("If-None-Match", `"a b"`)
+	req.Header.Add("If-None-Match", etag)
+	require.Equal(t, 200, serve(h, req).Code)
+
+	for _, inm := range []string{`"other"`, `W/"other"`, strings.Trim(etag, `"`), "junk " + etag, `"unterminated`, `"a b", ` + etag} {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.Header.Set("If-None-Match", inm)
+		w := serve(h, req)
+		require.Equal(t, 200, w.Code, inm)
+		require.Equal(t, `{"n":1}`, w.Body.String(), inm)
+	}
+}
+
+func TestContentETagOnlyForWholeGETOK(t *testing.T) {
+	body := func(status int) http.HandlerFunc {
+		return func(rw http.ResponseWriter, r *http.Request) {
+			rw.WriteHeader(status)
+			_, _ = io.WriteString(rw, "body")
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		policy  httpregistry.ResponsePolicy
+		method  string
+		handler http.HandlerFunc
+	}{
+		{"not 200", httpregistry.ResponsePolicy{}, "GET", body(201)},
+		{"error", httpregistry.ResponsePolicy{}, "GET", body(404)},
+		{"POST", httpregistry.ResponsePolicy{}, "POST", body(200)},
+		{"streaming", httpregistry.ResponsePolicy{Buffer: httpregistry.Streaming}, "GET", body(200)},
+		{"flushed", httpregistry.ResponsePolicy{}, "GET", func(rw http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(rw, "body")
+			rw.(http.Flusher).Flush()
+		}},
+	} {
+		r := httpregistry.New(compiler, httpregistry.Config{})
+		var ran bool
+		handler := func(rw http.ResponseWriter, r *http.Request) { ran = true; tc.handler(rw, r) }
+		r.Handle(httpregistry.Spec[metadata]{Method: tc.method, Path: "/", Metadata: metadata{Public: true}, Response: tc.policy}, httpregistry.Custom(http.HandlerFunc(handler)))
+		req := httptest.NewRequest(tc.method, "/", nil)
+		req.Header.Set("If-None-Match", "*")
+		w := serve(r.Handler(), req)
+		require.True(t, ran, tc.name)
+		require.Empty(t, w.Header().Get("ETag"), tc.name)
+		require.NotEqual(t, 304, w.Code, tc.name)
+	}
+
+	// Handler mode adds no ETag; "*" still matches a 200, as RFC 9110 says.
+	h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{ETag: httpregistry.ETagHandler}, body(200))
+	w := serve(h, httptest.NewRequest("GET", "/", nil))
+	require.Equal(t, 200, w.Code)
+	require.Empty(t, w.Header().Get("ETag"))
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("If-None-Match", "*")
+	require.Equal(t, 304, serve(h, req).Code)
+
+	// A HEAD whose handler writes nothing gets no ETag or Content-Length.
+	h = registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, func(http.ResponseWriter, *http.Request) {})
+	w = serve(h, httptest.NewRequest("HEAD", "/", nil))
+	require.Empty(t, w.Header().Get("ETag"))
+	require.Empty(t, w.Header().Get("Content-Length"))
+
+	// A HEAD whose handler writes the GET body gets the GET's ETag.
+	h = registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, body(200))
+	require.Equal(t,
+		serve(h, httptest.NewRequest("GET", "/", nil)).Header().Get("ETag"),
+		serve(h, httptest.NewRequest("HEAD", "/", nil)).Header().Get("ETag"))
+}
+
+func TestHandlerETag(t *testing.T) {
+	for _, mode := range []httpregistry.ETagMode{httpregistry.ETagContent, httpregistry.ETagHandler} {
+		h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{ETag: mode}, func(rw http.ResponseWriter, r *http.Request) {
+			rw.Header().Set("ETag", `W/"v7"`)
+			_, _ = io.WriteString(rw, "body")
+		})
+		w := serve(h, httptest.NewRequest("GET", "/", nil))
+		require.Equal(t, `W/"v7"`, w.Header().Get("ETag"), "%s: the handler's ETag is kept", mode)
+
+		req := httptest.NewRequest("GET", "/", nil)
+		req.Header.Set("If-None-Match", `"v7"`)
+		require.Equal(t, 304, serve(h, req).Code, "%s: weak comparison", mode)
+	}
 }

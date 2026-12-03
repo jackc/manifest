@@ -134,7 +134,7 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 		headers := w.Header().Clone()
 		st := &requestState{id: id, policy: cfg.Response}
 		ctx := context.WithValue(req.Context(), requestKey{}, st)
-		rw := &responseWriter{ResponseWriter: w, st: st, limit: cfg.ResponseBufferBytes}
+		rw := &responseWriter{ResponseWriter: w, req: req, st: st, limit: cfg.ResponseBufferBytes}
 
 		defer func() {
 			p := recover()
