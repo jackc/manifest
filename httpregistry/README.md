@@ -6,7 +6,11 @@ of Manifest and imports neither application code nor the `action` package. It ca
 
 ## Reading the source
 
-- `registry.go` owns registration, metadata compilation, routing, and inventory.
+- `registry.go` owns configuration, registration, metadata compilation,
+  routing, and inventory.
+- `requests.go` wraps every request: request ID, panic recovery, and the
+  per-request record. `response.go` is the response writer it installs, and
+  `slog.go` is `SlogLog`, the ready-made record writer.
 - `binding.go` defines the public binding types. `Bind` assembles the endpoint;
   `operationHandler` decodes parameters, invokes the typed operation, and writes
   its response. These are the only binding functions with generic type parameters.
@@ -21,7 +25,10 @@ of Manifest and imports neither application code nor the `action` package. It ca
 
 ## Registration and metadata
 
-Create a `Registry[M]` with an application-owned metadata compiler. Register an
+Create a `Registry[M]` with `New(compiler, Config{…})`: an application-owned
+metadata compiler, and a `Config` holding everything about the registry that is
+not an endpoint. The zero `Config` is valid. `New` copies it, and invalid
+configuration panics. Register an
 endpoint using `Handle(Spec[M], Endpoint)`. Use `Custom(http.Handler)` for ordinary handlers and
 `Bind` for typed operations. `CustomFactory(func() (http.Handler, error))` defers
 custom handler construction until registration determines that the endpoint is
@@ -37,8 +44,9 @@ The compiler is mandatory and runs for every declaration, including disabled
 ones. It returns named `Stage` values coupling actual wrappers with their
 inspectable identities. The registry assigns no policy meaning to metadata.
 A descriptive-only compiler can explicitly return no stages. Named global
-stages are optional and also run for unmatched paths and unsupported methods.
-The first stage is outermost. There is no subrouter policy inheritance.
+stages (`Config.Stages`) are optional and also run for unmatched paths and
+unsupported methods. They run inside the registry's own request handling (see
+below). The first stage is outermost. There is no subrouter policy inheritance.
 
 Invalid registrations and binding plans panic at construction, like the action
 catalog's invalid definitions. Duplicate or ambiguous routes, invalid stages,
@@ -49,8 +57,8 @@ are enabled. A named
 Disabled declarations remain in the inventory, with their prospective stages.
 
 Requests that match no enabled endpoint get `ServeMux`'s plain 404, or 405
-with an `Allow` header, unless `SetUnmatched(Unmatched{Name, Handle, MaxBodyBytes})` names
-an application handler, once and before `Handler()`. It receives the methods
+with an `Allow` header, unless `Config.Unmatched` (`Unmatched{Name, Handle,
+MaxBodyBytes}`) names an application handler. It receives the methods
 enabled at the request's path, as `ServeMux` would list them in `Allow`: none
 for an unknown path, otherwise the method is unsupported. `HEAD` is listed
 wherever `GET` is, and so is a `GET` that `ServeMux` would redirect to an
@@ -77,10 +85,123 @@ server; an explicit `HEAD` endpoint takes precedence. Unclean paths such as
 so a global stage can log by route once the next handler returns; a `HEAD`
 served by a `GET` endpoint names that endpoint. It is empty for unmatched
 requests and redirects. Unlike `r.Pattern`, it reaches stages whose request an
-inner stage replaced with `WithContext`.
+inner stage replaced with `WithContext`. `RequestRecord.Route` holds the same
+value.
 
 There are no mounts. A protocol served at one URL, such as MCP's Streamable
 HTTP transport, is an endpoint for each method it accepts.
+
+## Request handling
+
+Every request passes through the registry's own handling before the global
+stages run, whatever the configuration. It:
+
+1. assigns a request ID, available as `RequestID(ctx)` and sent on every
+   response as `X-Request-Id` (`RequestIDHeader`). The ID is 128 random bits
+   (`crypto/rand.Text`). `Config.RequestID`, a `RequestIDConfig`, holds the
+   ID settings. With `TrustIncoming`, a request that carries exactly one
+   `X-Request-Id` of 1 to 64 characters from `[A-Za-z0-9._:-]` keeps that ID.
+   Enable it only behind a proxy that sets or strips the header, since
+   clients otherwise choose their own IDs;
+2. installs one response writer that records the status and body size for
+   every stage and handler, matched or not;
+3. recovers panics from global stages, endpoint stages, handlers, and the
+   unmatched handler;
+4. passes a `RequestRecord` to `Config.Log`, if set, once the request finishes.
+
+### The record
+
+`Config.Log` is a `*RequestLog{Name, Write}`. `Write` receives the handler's
+context and a `RequestRecord`:
+
+| Field | Value |
+|---|---|
+| `Request` | the request as the registry received it |
+| `ID` | the request ID |
+| `Route` | the declared path of the endpoint that served it; empty when unmatched |
+| `Status` | the final status sent; 200 when the handler wrote nothing; 0 when none was sent |
+| `Bytes` | body bytes written |
+| `Duration` | from arrival until the record |
+| `Hijacked` | whether the handler hijacked the connection |
+| `Panic`, `Stack` | the recovered value, and its stack for every panic except `http.ErrAbortHandler` |
+| `Err` | the last error passed to `SetLogError(ctx, err)` |
+| `Attrs` | the `slog.Attr` values passed to `AddLogAttrs(ctx, …)`, in order |
+
+`AddLogAttrs` and `SetLogError` are safe for concurrent use and do nothing for
+a context the registry did not create. Values added after the handler returns
+are lost. A stage that identifies the user, such as a session loader, adds the
+user's attributes with `AddLogAttrs`.
+
+Nothing reads or buffers the request body. Any logger can write the record; the
+registry's only tie to `log/slog` is the `slog.Attr` type of `Attrs`.
+
+### Panics
+
+Informational responses (1xx other than 101) do not start the response.
+
+- **Before the response starts:** the response headers are reset to those
+  present when the registry called the global stages. That drops anything a
+  stage or handler set, such as a cookie from an operation that did not finish,
+  and keeps `X-Request-Id`. `Config.Recovered` then writes the response; the
+  default is a plain-text 500. If `Recovered` writes nothing, the status is 500.
+- **After the response started, or after a hijack:** the registry panics with
+  `http.ErrAbortHandler` once the record is written, so `net/http` aborts the
+  connection without logging again. A client never takes a truncated response
+  for a complete one.
+- **`http.ErrAbortHandler` itself** is recorded without a stack and passed on.
+
+Without `Config.Log`, a recovered panic is logged to `slog.Default()` at
+`ERROR` with its request ID and stack, where `net/http` would otherwise have
+logged it. Nothing else is logged.
+
+### SlogLog
+
+`SlogLog(logger, SlogOptions{ClientIP})` returns a `RequestLog` named `slog`
+that writes one record per request:
+
+| Attribute | Value |
+|---|---|
+| `msg` | `GET /items/7 => HTTP 200 (1.2ms)` |
+| `request_id` | the request ID |
+| `http.request.method` | the method |
+| `url.path` | the escaped path, never the query string |
+| `http.route` | the route, when matched |
+| `client.ip` | `SlogOptions.ClientIP`'s result, otherwise the host of `RemoteAddr` |
+| `user_agent.original` | the `User-Agent` header |
+| `http.response.status_code` | the status |
+| `http.response.body.bytes` | body bytes written |
+| `event.duration` | nanoseconds |
+| `http.hijacked` | `true` when hijacked |
+| `http.request.canceled` | `true` when the request's context ended before the record |
+| `error.message`, `error.stack_trace` | for a panic |
+| `error` | from `SetLogError` |
+
+Attributes from `AddLogAttrs` follow. The names follow the Elastic Common
+Schema, as `go-chi/httplog`'s default schema does, so existing log queries keep
+working. The level is `ERROR` for a 5xx status or a panic, `INFO` for 429,
+`WARN` for another 4xx status or an `http.ErrAbortHandler` panic, and `INFO`
+otherwise. The logger's handler decides which levels are written, and a record
+it would discard is not built.
+
+### Migrating from go-chi/httplog and chi's RequestID
+
+The stages `request-id`, `response-request-id`, and `request-log-and-recovery`
+are removed; `Config.Log: SlogLog(logger, …)` replaces them, and the registry
+handles IDs and recovery itself.
+
+- `middleware.GetReqID(ctx)` becomes `httpregistry.RequestID(ctx)`.
+- `httplog.SetError` becomes `httpregistry.SetLogError`, and `httplog.SetAttrs`
+  becomes `httpregistry.AddLogAttrs`.
+- `LogExtraAttrs` attributes come from `AddLogAttrs` calls in the stage that
+  knows them, such as the session loader. The request ID is already logged.
+- `Options.Level` is gone: set the level on the logger's handler.
+- Fields `go-chi/httplog` logged that are dropped: `url.full` and the query
+  string in the message (they can carry secrets), `url.domain`, `url.scheme`,
+  `http.version`, `http.request.headers` (`Content-Type`, `Origin`),
+  `http.request.body.bytes`, `http.request.referrer`, and
+  `http.response.headers`. A stage that needs one adds it with `AddLogAttrs`.
+- A recovered panic now answers with `Recovered`'s body instead of an empty
+  500, and a panic after the response started aborts the connection.
 
 ## Request body limits
 
@@ -198,7 +319,10 @@ described only as custom: the inventory does not see which rules it applies.
 contains full metadata, activation, effective ordered stages, target kind,
 executable binding details where available, explicit inspection gaps, and its
 body limit. When an unmatched handler is set, `unmatched` gives its
-name, stages, and body limit.
+name, stages, and body limit. At the top level, `request_log` names
+`Config.Log` (absent when there is none), `recovered` is `default` or
+`custom`, and `request_id` reports `Config.RequestID`. The schema
+version is 4.
 
 The registry establishes installed dispatch and wrapper construction. A binding
 establishes parameter mapping and its direct operation handle. Wrapper names,
@@ -219,5 +343,9 @@ embedded fields, derived inputs and their zero and path options, custom
 handler body decoding against a binding's, custom encoders, ordering, routing
 and route conflicts, `ServeMux` path behavior, trailing placeholders, matched paths, unmatched requests,
 independent instances, frozen registration, strict versus legacy decoding, conflicting mappings, size
-limits, typed invocation, and snapshot isolation. An architecture check rejects imports of other
+limits, typed invocation, and snapshot isolation. Request handling tests cover
+request IDs and trusted incoming IDs, record contents, `SlogLog`'s attributes
+and levels, panics before and after the response starts, in global stages,
+after a hijack, and without a log, custom recovery responses, the response
+writer's optional interfaces, and the request configuration in the inventory. An architecture check rejects imports of other
 Manifest packages that have no approved exception.

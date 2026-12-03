@@ -46,7 +46,7 @@ func registryFor(ep httpregistry.Endpoint, path string) *httpregistry.Registry[m
 
 // limitedRegistryFor registers ep with a body limit; zero means none.
 func limitedRegistryFor(ep httpregistry.Endpoint, path string, maxBodyBytes int64) *httpregistry.Registry[metadata] {
-	r := httpregistry.New(compiler)
+	r := httpregistry.New(compiler, httpregistry.Config{})
 	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: path, Metadata: metadata{Public: true}, MaxBodyBytes: maxBodyBytes}, ep)
 	return r
 }
@@ -148,7 +148,7 @@ func TestBindingErrorsAndAuthBeforeDecode(t *testing.T) {
 	calls := 0
 	op := operation[params, bool]{call: func(context.Context, string, params) (bool, error) { calls++; return false, fmt.Errorf("domain error") }}
 	ep := httpregistry.Bind(op, "", httpregistry.Binding{JSON: httpregistry.StrictJSON, Status: 200, Errors: errorWriter(), Inputs: []httpregistry.Input{{Source: "body", Name: "note", Field: "Note"}}})
-	r := httpregistry.New(compiler)
+	r := httpregistry.New(compiler, httpregistry.Config{})
 	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/"}, ep)
 	h := r.Handler()
 	require.Equal(t, 401, request(h, "POST", "/", `not json`).Code)

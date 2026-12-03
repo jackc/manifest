@@ -13,7 +13,8 @@ Applications own their dependencies, metadata, and policy semantics.
   `Catalog` finds each call's dispatcher through its dependencies, so its
   actions bind to the HTTP and MCP registries without an application wrapper.
 - `github.com/jackc/manifest/httpregistry`: HTTP routing, metadata compilation,
-  per-endpoint request body limits, typed operation bindings, and inventories
+  per-endpoint request body limits, request IDs, panic recovery, per-request
+  log records, typed operation bindings, and inventories
   derived from the same declarations that serve requests. See the [HTTP registry contract](httpregistry/README.md).
 - `github.com/jackc/manifest/mcpregistry`: explicit MCP tool registration, typed
   and raw operation bindings, context policies, and an inventory of those same
@@ -26,8 +27,8 @@ Applications own their dependencies, metadata, and policy semantics.
 The packages are independent by default. HTTP and MCP bindings accept
 structural operation interfaces, so applications can adapt their action
 pipeline without coupling either registry to a particular catalog or
-application host. Where one package needs a value another provides, such as a
-matched route, it takes a callback, and the application connects the two.
+application host. Where one package needs a value another provides, it takes
+a callback, and the application connects the two.
 
 Independence is a default, not an absolute. A package may import another
 Manifest package when its developer approves it because the alternative would

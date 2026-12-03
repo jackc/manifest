@@ -36,7 +36,7 @@ func request(h http.Handler, method, path, body string) *httptest.ResponseRecord
 	return w
 }
 func TestRegistryPolicyAndRouting(t *testing.T) {
-	r := httpregistry.New(compiler)
+	r := httpregistry.New(compiler, httpregistry.Config{})
 	calls := 0
 	ep := httpregistry.Custom(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		calls++
@@ -71,7 +71,7 @@ func TestRegistryPolicyAndRouting(t *testing.T) {
 	require.Equal(t, "test-auth", r.Inventory().Endpoints[1].Stages[0])
 }
 func TestServeMuxPathBehavior(t *testing.T) {
-	r := httpregistry.New(compiler)
+	r := httpregistry.New(compiler, httpregistry.Config{})
 	echo := httpregistry.Custom(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		fmt.Fprintf(w, "%s|%s", req.Method, httpregistry.PathParam(req, "id"))
 	}))
@@ -151,17 +151,19 @@ func TestInvalidRegistrations(t *testing.T) {
 			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a"}, httpregistry.Endpoint{})
 		}},
 	} {
-		t.Run(tc.name, func(t *testing.T) { require.Panics(t, func() { tc.register(httpregistry.New(compiler)) }) })
+		t.Run(tc.name, func(t *testing.T) {
+			require.Panics(t, func() { tc.register(httpregistry.New(compiler, httpregistry.Config{})) })
+		})
 	}
-	require.Panics(t, func() { httpregistry.New[metadata](nil) })
+	require.Panics(t, func() { httpregistry.New[metadata](nil, httpregistry.Config{}) })
 	// Conflicts name both declarations without ServeMux's registration sites.
 	require.PanicsWithValue(t, "httpregistry: GET /{b}: GET /{b} matches the same requests as GET /{a}", func() {
-		r := httpregistry.New(compiler)
+		r := httpregistry.New(compiler, httpregistry.Config{})
 		r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/{a}"}, ep)
 		r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/{b}"}, ep)
 	})
 	require.Panics(t, func() {
-		r := httpregistry.New(func(httpregistry.Spec[metadata]) ([]httpregistry.Stage, error) { return nil, fmt.Errorf("bad policy") })
+		r := httpregistry.New(func(httpregistry.Spec[metadata]) ([]httpregistry.Stage, error) { return nil, fmt.Errorf("bad policy") }, httpregistry.Config{})
 		r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a"}, ep)
 	})
 }
@@ -178,12 +180,12 @@ func TestStageOrderAndInstanceIsolation(t *testing.T) {
 	}
 	r := httpregistry.New(func(httpregistry.Spec[metadata]) ([]httpregistry.Stage, error) {
 		return []httpregistry.Stage{stage("policy")}, nil
-	}, stage("outer"), stage("inner"))
+	}, httpregistry.Config{Stages: []httpregistry.Stage{stage("outer"), stage("inner")}})
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a"}, httpregistry.Custom(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { order = append(order, "endpoint") })))
 	request(r.Handler(), "GET", "/a", "")
 	require.Equal(t, []string{"outer", "inner", "policy", "endpoint", "after-policy", "after-inner", "after-outer"}, order)
 	require.Equal(t, []string{"outer", "inner", "policy"}, r.Inventory().Endpoints[0].Stages)
-	other := httpregistry.New(compiler)
+	other := httpregistry.New(compiler, httpregistry.Config{})
 	require.Empty(t, other.Inventory().Endpoints)
 	require.Equal(t, 404, request(other.Handler(), "GET", "/a", "").Code)
 	order = nil
@@ -192,7 +194,7 @@ func TestStageOrderAndInstanceIsolation(t *testing.T) {
 }
 
 func TestCustomFactoriesOnlyConstructEnabledEndpoints(t *testing.T) {
-	r := httpregistry.New(compiler)
+	r := httpregistry.New(compiler, httpregistry.Config{})
 	calls := 0
 	endpoint := httpregistry.CustomFactory(func() (http.Handler, error) {
 		calls++
@@ -212,15 +214,15 @@ func TestCustomFactoriesOnlyConstructEnabledEndpoints(t *testing.T) {
 	require.Equal(t, 2, calls) // serving and inventory reads do not reconstruct handlers
 	require.Panics(t, func() { httpregistry.CustomFactory(nil) })
 	require.Panics(t, func() {
-		invalid := httpregistry.New(compiler)
+		invalid := httpregistry.New(compiler, httpregistry.Config{})
 		invalid.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/"}, httpregistry.CustomFactory(func() (http.Handler, error) { return nil, nil }))
 	})
 	require.PanicsWithValue(t, "httpregistry: GET /broken: bad config", func() {
-		failing := httpregistry.New(compiler)
+		failing := httpregistry.New(compiler, httpregistry.Config{})
 		failing.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/broken"}, httpregistry.CustomFactory(func() (http.Handler, error) { return nil, errors.New("bad config") }))
 	})
 	// A disabled endpoint never runs its factory, so its error cannot surface.
-	quiet := httpregistry.New(compiler)
+	quiet := httpregistry.New(compiler, httpregistry.Config{})
 	quiet.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/broken", When: &httpregistry.Condition{Name: "off"}}, httpregistry.CustomFactory(func() (http.Handler, error) { return nil, errors.New("bad config") }))
 }
 
@@ -236,7 +238,12 @@ func TestUnmatchedRequests(t *testing.T) {
 			next.ServeHTTP(w, r)
 		})
 	}}
-	r := httpregistry.New(compiler, header)
+	unmatched := &httpregistry.Unmatched{Name: "test-unmatched", Handle: func(w http.ResponseWriter, req *http.Request, allowed []string) {
+		replies = append(replies, reply{req.URL.Path, allowed})
+		w.WriteHeader(418)
+	}}
+	r := httpregistry.New(compiler, httpregistry.Config{Stages: []httpregistry.Stage{header}, Unmatched: unmatched})
+	unmatched.Name = "changed after New" // New keeps its own copy
 	ok := httpregistry.Custom(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") }))
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/items/{id}", Metadata: metadata{Public: true}}, ok)
 	r.Handle(httpregistry.Spec[metadata]{Method: "DELETE", Path: "/items/{id}", Metadata: metadata{Public: true}}, ok)
@@ -244,11 +251,6 @@ func TestUnmatchedRequests(t *testing.T) {
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/off", When: &httpregistry.Condition{Name: "off"}}, ok)
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/private"}, ok)
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/files/{id}/{name...}", Metadata: metadata{Public: true}}, ok)
-	require.Nil(t, r.Inventory().Unmatched)
-	r.SetUnmatched(httpregistry.Unmatched{Name: "test-unmatched", Handle: func(w http.ResponseWriter, req *http.Request, allowed []string) {
-		replies = append(replies, reply{req.URL.Path, allowed})
-		w.WriteHeader(418)
-	}})
 	h := r.Handler()
 
 	for _, tc := range []struct {
@@ -287,22 +289,16 @@ func TestUnmatchedRequests(t *testing.T) {
 	require.Equal(t, &httpregistry.UnmatchedEntry{Name: "test-unmatched", Stages: []string{"global-header"}}, inv.Unmatched)
 	inv.Unmatched.Stages[0] = "changed"
 	require.Equal(t, "global-header", r.Inventory().Unmatched.Stages[0])
-	require.Panics(t, func() {
-		r.SetUnmatched(httpregistry.Unmatched{Name: "late", Handle: func(http.ResponseWriter, *http.Request, []string) {}})
-	})
 }
 
 func TestUnmatchedDeclarations(t *testing.T) {
 	handle := func(http.ResponseWriter, *http.Request, []string) {}
-	require.Panics(t, func() { httpregistry.New(compiler).SetUnmatched(httpregistry.Unmatched{Handle: handle}) })
-	require.Panics(t, func() { httpregistry.New(compiler).SetUnmatched(httpregistry.Unmatched{Name: "x"}) })
 	require.Panics(t, func() {
-		r := httpregistry.New(compiler)
-		r.SetUnmatched(httpregistry.Unmatched{Name: "x", Handle: handle})
-		r.SetUnmatched(httpregistry.Unmatched{Name: "y", Handle: handle})
+		httpregistry.New(compiler, httpregistry.Config{Unmatched: &httpregistry.Unmatched{Handle: handle}})
 	})
+	require.Panics(t, func() { httpregistry.New(compiler, httpregistry.Config{Unmatched: &httpregistry.Unmatched{Name: "x"}}) })
 	// Without a handler, ServeMux replies and the inventory has no unmatched entry.
-	r := httpregistry.New(compiler)
+	r := httpregistry.New(compiler, httpregistry.Config{})
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a", Metadata: metadata{Public: true}}, httpregistry.Custom(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})))
 	h := r.Handler()
 	require.Equal(t, 404, request(h, "GET", "/missing", "").Code)
@@ -323,7 +319,7 @@ func TestTrailingPlaceholder(t *testing.T) {
 				next.ServeHTTP(w, req)
 			})
 		}}}, nil
-	})
+	}, httpregistry.Config{})
 	echo := httpregistry.Custom(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		fmt.Fprintf(w, "%s|%s", httpregistry.PathParam(req, "id"), httpregistry.PathParam(req, "name"))
 	}))
@@ -362,7 +358,7 @@ func TestMatchedPath(t *testing.T) {
 			matched = append(matched, httpregistry.MatchedPath(req))
 		})
 	}}
-	r := httpregistry.New(compiler, logger)
+	r := httpregistry.New(compiler, httpregistry.Config{Stages: []httpregistry.Stage{logger}})
 	ok := httpregistry.Custom(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/items/{id}", Metadata: metadata{Public: true}}, ok)
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/private"}, ok)
@@ -395,14 +391,13 @@ func TestBodyLimits(t *testing.T) {
 	r := httpregistry.New(func(spec httpregistry.Spec[metadata]) ([]httpregistry.Stage, error) {
 		compiled = append(compiled, spec.MaxBodyBytes)
 		return nil, nil
-	})
+	}, httpregistry.Config{Unmatched: &httpregistry.Unmatched{Name: "unmatched", Handle: func(w http.ResponseWriter, req *http.Request, _ []string) {
+		readHandler(w, req)
+	}, MaxBodyBytes: 8}})
 	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/small", MaxBodyBytes: 8}, readBody)
 	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/unlimited"}, readBody)
 	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/off", MaxBodyBytes: 4, When: &httpregistry.Condition{Name: "off"}}, readBody)
 	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/files/{name...}", MaxBodyBytes: 8}, readBody)
-	r.SetUnmatched(httpregistry.Unmatched{Name: "unmatched", Handle: func(w http.ResponseWriter, req *http.Request, _ []string) {
-		readHandler(w, req)
-	}, MaxBodyBytes: 8})
 	// The compiler sees each declaration's limit.
 	require.Equal(t, []int64{8, 0, 4, 8}, compiled)
 	h := r.Handler()
@@ -434,7 +429,7 @@ func TestBodyLimits(t *testing.T) {
 	require.Equal(t, int64(8), inv.Unmatched.MaxBodyBytes)
 	data, err := json.Marshal(inv)
 	require.NoError(t, err)
-	require.Contains(t, string(data), `"schema_version":3`)
+	require.Contains(t, string(data), `"schema_version":4`)
 	require.Contains(t, string(data), `"max_body_bytes":8`)
 	require.Contains(t, string(data), `"max_body_bytes":0`)
 }
@@ -451,7 +446,7 @@ func TestBodyLimitWrapsEndpointStages(t *testing.T) {
 				next.ServeHTTP(w, req)
 			})
 		}}}, nil
-	})
+	}, httpregistry.Config{})
 	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/", MaxBodyBytes: 4}, httpregistry.Custom(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})))
 	require.Equal(t, 413, request(r.Handler(), "POST", "/", "12345").Code)
 	require.Equal(t, 200, request(r.Handler(), "POST", "/", "1234").Code)
@@ -460,9 +455,9 @@ func TestBodyLimitWrapsEndpointStages(t *testing.T) {
 func TestBodyLimitDeclarations(t *testing.T) {
 	ok := httpregistry.Custom(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	require.PanicsWithValue(t, "httpregistry: negative body limit", func() {
-		httpregistry.New(compiler).Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/", MaxBodyBytes: -1}, ok)
+		httpregistry.New(compiler, httpregistry.Config{}).Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/", MaxBodyBytes: -1}, ok)
 	})
 	require.PanicsWithValue(t, "httpregistry: negative body limit", func() {
-		httpregistry.New(compiler).SetUnmatched(httpregistry.Unmatched{Name: "x", Handle: func(http.ResponseWriter, *http.Request, []string) {}, MaxBodyBytes: -1})
+		httpregistry.New(compiler, httpregistry.Config{Unmatched: &httpregistry.Unmatched{Name: "x", Handle: func(http.ResponseWriter, *http.Request, []string) {}, MaxBodyBytes: -1}})
 	})
 }
