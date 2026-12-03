@@ -78,7 +78,7 @@ type Unmatched struct {
 type Endpoint struct {
 	// factory builds the handler; registration calls it only for enabled
 	// endpoints. Custom and Bind wrap a handler they already hold.
-	factory     func() http.Handler
+	factory     func() (http.Handler, error)
 	description Description
 	pathParams  []string
 }
@@ -89,7 +89,7 @@ func Custom(handler http.Handler) Endpoint {
 		panic("httpregistry: nil handler")
 	}
 	return Endpoint{
-		factory: func() http.Handler { return handler },
+		factory: func() (http.Handler, error) { return handler, nil },
 		description: Description{
 			Kind: "custom",
 			Gaps: []string{"handler internals and transitive action calls are not inspected"},
@@ -99,8 +99,9 @@ func Custom(handler http.Handler) Endpoint {
 
 // CustomFactory describes an opaque handler without constructing it yet.
 // Registration calls the factory once for each enabled endpoint and never for
-// disabled endpoints. Like Custom, this makes no claims about handler internals.
-func CustomFactory(factory func() http.Handler) Endpoint {
+// disabled endpoints. A factory error panics with the route, like a metadata
+// compiler error. Like Custom, this makes no claims about handler internals.
+func CustomFactory(factory func() (http.Handler, error)) Endpoint {
 	if factory == nil {
 		panic("httpregistry: nil handler factory")
 	}
@@ -193,7 +194,10 @@ func (r *Registry[M]) register(spec Spec[M], ep Endpoint, mount bool) {
 	enabled := spec.When == nil || spec.When.Enabled
 	names := append(stageNames(r.global), stageNames(stages)...)
 	if enabled {
-		handler := ep.factory()
+		handler, err := ep.factory()
+		if err != nil {
+			panic(fmt.Sprintf("httpregistry: %s %s: %v", spec.Method, spec.Path, err))
+		}
 		if handler == nil {
 			panic("httpregistry: handler factory returned nil")
 		}

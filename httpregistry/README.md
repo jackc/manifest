@@ -24,9 +24,10 @@ of Manifest and imports neither application code nor the `action` package. It ca
 Create a `Registry[M]` with an application-owned metadata compiler. Register an
 endpoint using `Handle(Spec[M], Endpoint)` or an opaque protocol handler using
 `Mount(Spec[M], Endpoint)`. Use `Custom(http.Handler)` for ordinary handlers and
-`Bind` for typed operations. `CustomFactory(func() http.Handler)` defers custom
-handler construction until registration determines that the endpoint is enabled;
-disabled declarations retain their description without running the factory.
+`Bind` for typed operations. `CustomFactory(func() (http.Handler, error))` defers
+custom handler construction until registration determines that the endpoint is
+enabled; disabled declarations retain their description without running the
+factory. A factory error panics at registration, naming the route.
 `Handler()` freezes registration and returns an
 `http.Handler`; there is no exposed router or alternative registration path.
 Construction is single-threaded. After freezing, requests and inventory reads

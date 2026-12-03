@@ -2,6 +2,7 @@ package httpregistry_test
 
 import (
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -165,9 +166,9 @@ func TestStageOrderAndInstanceIsolation(t *testing.T) {
 func TestCustomFactoriesOnlyConstructEnabledEndpoints(t *testing.T) {
 	r := httpregistry.New(compiler)
 	calls := 0
-	endpoint := httpregistry.CustomFactory(func() http.Handler {
+	endpoint := httpregistry.CustomFactory(func() (http.Handler, error) {
 		calls++
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ready") })
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ready") }), nil
 	})
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/off", When: &httpregistry.Condition{Name: "off"}}, endpoint)
 	r.Mount(httpregistry.Spec[metadata]{Path: "/off-mount", When: &httpregistry.Condition{Name: "off"}}, endpoint)
@@ -184,8 +185,15 @@ func TestCustomFactoriesOnlyConstructEnabledEndpoints(t *testing.T) {
 	require.Panics(t, func() { httpregistry.CustomFactory(nil) })
 	require.Panics(t, func() {
 		invalid := httpregistry.New(compiler)
-		invalid.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/"}, httpregistry.CustomFactory(func() http.Handler { return nil }))
+		invalid.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/"}, httpregistry.CustomFactory(func() (http.Handler, error) { return nil, nil }))
 	})
+	require.PanicsWithValue(t, "httpregistry: GET /broken: bad config", func() {
+		failing := httpregistry.New(compiler)
+		failing.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/broken"}, httpregistry.CustomFactory(func() (http.Handler, error) { return nil, errors.New("bad config") }))
+	})
+	// A disabled endpoint never runs its factory, so its error cannot surface.
+	quiet := httpregistry.New(compiler)
+	quiet.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/broken", When: &httpregistry.Condition{Name: "off"}}, httpregistry.CustomFactory(func() (http.Handler, error) { return nil, errors.New("bad config") }))
 }
 
 func TestUnmatchedRequests(t *testing.T) {

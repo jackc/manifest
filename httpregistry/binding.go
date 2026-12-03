@@ -93,7 +93,7 @@ func Bind[D, P, R any](operation Operation[D, P, R], dependencies D, spec Bindin
 	description := plan.describe(operation.Name(), operation.Description())
 	handler := operationHandler(operation, dependencies, plan)
 	return Endpoint{
-		factory:    func() http.Handler { return handler },
+		factory:    func() (http.Handler, error) { return handler, nil },
 		pathParams: plan.pathNames,
 		description: Description{
 			Kind:    "action",
