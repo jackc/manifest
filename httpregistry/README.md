@@ -22,8 +22,7 @@ of Manifest and imports neither application code nor the `action` package. It ca
 ## Registration and metadata
 
 Create a `Registry[M]` with an application-owned metadata compiler. Register an
-endpoint using `Handle(Spec[M], Endpoint)` or an opaque protocol handler using
-`Mount(Spec[M], Endpoint)`. Use `Custom(http.Handler)` for ordinary handlers and
+endpoint using `Handle(Spec[M], Endpoint)`. Use `Custom(http.Handler)` for ordinary handlers and
 `Bind` for typed operations. `CustomFactory(func() (http.Handler, error))` defers
 custom handler construction until registration determines that the endpoint is
 enabled; disabled declarations retain their description without running the
@@ -42,46 +41,57 @@ stages are optional and also run for unmatched paths and unsupported methods.
 The first stage is outermost. There is no subrouter policy inheritance.
 
 Invalid registrations and binding plans panic at construction, like the action
-catalog's invalid definitions. Duplicate method/pattern shapes, overlapping
-mount boundaries, invalid stages, and late registration are rejected. A named
+catalog's invalid definitions. Duplicate or ambiguous routes, invalid stages,
+and late registration are rejected. Routes are checked against every
+declaration, disabled ones included, so a conflict fails whichever conditions
+are enabled. A named
 `Condition` controls both installation and the inventory's `enabled` field.
 Disabled declarations remain in the inventory, with their prospective stages.
 
-Requests that match no enabled endpoint get the router's plain 404, or 405
+Requests that match no enabled endpoint get `ServeMux`'s plain 404, or 405
 with an `Allow` header, unless `SetUnmatched(Unmatched{Name, Handle, MaxBodyBytes})` names
 an application handler, once and before `Handler()`. It receives the methods
-enabled at the request's path: none for an unknown path, otherwise the method
-is unsupported. Methods the router does not know, such as `PROPFIND`, are
-refused before routing, even under a mount, so they reach this handler too.
-Requests for disabled endpoints are unmatched. Global stages wrap the handler;
+enabled at the request's path, as `ServeMux` would list them in `Allow`: none
+for an unknown path, otherwise the method is unsupported. `HEAD` is listed
+wherever `GET` is, and so is a `GET` that `ServeMux` would redirect to an
+endpoint. Requests for disabled endpoints are unmatched. Global stages wrap the handler;
 endpoint stages do not. The inventory names it and its stages.
 
-Chi is currently a private routing implementation. Only literal segments,
-whole-segment `{name}` placeholders, and a final `{name...}` placeholder are
-accepted. `{name...}` matches the rest of the path, slashes included, and may
-be empty; literal and single-segment routes take precedence over it. Its value
-is read, and bound, like any other placeholder. Methods are explicit: GET does
-not implicitly register HEAD or OPTIONS. Paths retain existing Chi matching and
-escaping behavior, without automatic trailing-slash redirects. `PathParam`
-reads matched values without exposing Chi. `MatchedPath` names the declared
-path of the endpoint or mount that served a request, so a global stage can log
-by route once the next handler returns; it is empty for unmatched requests.
-Mounts accept a literal path without a trailing slash, delegate that path, its
-slash form, and descendants, and do not strip `URL.Path`. Root mounts and
-overlapping endpoint/mount boundaries, including a `{name...}` endpoint above a
-mount, are not supported in this first version. Router replacement should
-preserve or explicitly revise this contract.
+Routing is `net/http.ServeMux`; each endpoint becomes the pattern
+`"METHOD PATH"`. Paths are a subset of `ServeMux` patterns: literal segments,
+whole-segment `{name}` placeholders, and a final `{name...}` placeholder, with
+no host. `{name...}` matches the rest of the path, slashes included, and may
+be empty; more specific routes take precedence over it. A path ending in `/`
+matches only itself, as if it ended in `{$}`, rather than serving as a
+subtree. Placeholder values are decoded, so an encoded slash (`%2F`) reaches
+the handler as `/` while still matching within one segment. Read them with
+`PathParam`, which is `r.PathValue`.
+
+Otherwise `ServeMux` behavior applies unchanged. A `GET` endpoint also serves
+`HEAD`, running the same stages and handler, with the body discarded by the
+server; an explicit `HEAD` endpoint takes precedence. Unclean paths such as
+`/a/../b`, and the bare parent of a `{name...}` path (`/files` for
+`/files/{name...}`), are redirected with 307 before any endpoint stage runs.
+
+`MatchedPath` names the declared path of the endpoint that served a request,
+so a global stage can log by route once the next handler returns; a `HEAD`
+served by a `GET` endpoint names that endpoint. It is empty for unmatched
+requests and redirects. Unlike `r.Pattern`, it reaches stages whose request an
+inner stage replaced with `WithContext`.
+
+There are no mounts. A protocol served at one URL, such as MCP's Streamable
+HTTP transport, is an endpoint for each method it accepts.
 
 ## Request body limits
 
 `MaxBodyBytes` on a `Spec` or on `Unmatched` caps the request body of that
-endpoint, mount, or unmatched handler. Zero means no limit, and a negative
+endpoint or unmatched handler. Zero means no limit, and a negative
 limit panics. The compiler, the installed handler, and the inventory all see
 the declared value.
 
 For a positive limit, the registry wraps the body in `http.MaxBytesReader`
-before the endpoint's stages run, so stages, custom handlers, mounts, and
-bindings are all bounded. Zero installs no wrapper.
+before the endpoint's stages run, so stages, custom handlers, and bindings are
+all bounded. Zero installs no wrapper.
 Global stages run before routing and are not. Reading past the limit fails
 with `*http.MaxBytesError`; a handler that never reads the body is unaffected.
 A binding reports that error as an `InputError`.
@@ -194,7 +204,7 @@ The registry establishes installed dispatch and wrapper construction. A binding
 establishes parameter mapping and its direct operation handle. Wrapper names,
 error-policy names, and metadata are not proofs that arbitrary application code
 implements their stated semantics. Behavioral tests supply that evidence.
-Custom handlers and mounts do not claim a complete internal call graph. No direct
+Custom handlers do not claim a complete internal call graph. No direct
 binding does **not** mean a request cannot invoke actions through middleware,
 custom code, or a protocol server.
 
@@ -206,8 +216,8 @@ function inspection is needed.
 
 The tests cover metadata enforcement before decoding, text-decoded values,
 embedded fields, derived inputs and their zero and path options, custom
-handler body decoding against a binding's, custom encoders, ordering, routing and
-mount boundaries, trailing placeholders, matched paths, unmatched requests,
+handler body decoding against a binding's, custom encoders, ordering, routing
+and route conflicts, `ServeMux` path behavior, trailing placeholders, matched paths, unmatched requests,
 independent instances, frozen registration, strict versus legacy decoding, conflicting mappings, size
 limits, typed invocation, and snapshot isolation. An architecture check rejects dependencies on application
 code and other Manifest packages.

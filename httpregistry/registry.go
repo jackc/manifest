@@ -5,12 +5,11 @@ package httpregistry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
-
-	"github.com/go-chi/chi/v5"
 )
 
 // Stage couples an installed wrapper to its name. The name is a declaration,
@@ -20,8 +19,8 @@ type Stage struct {
 	Wrap func(http.Handler) http.Handler
 }
 
-// Compiler interprets application metadata for every endpoint, including mounts
-// and disabled declarations. It must not perform I/O or mutate metadata.
+// Compiler interprets application metadata for every endpoint, including
+// disabled declarations. It must not perform I/O or mutate metadata.
 type Compiler[M any] func(Spec[M]) ([]Stage, error)
 
 type Condition struct {
@@ -30,7 +29,7 @@ type Condition struct {
 }
 
 type Spec[M any] struct {
-	Method   string     `json:"method,omitempty"` // empty only for mounts
+	Method   string     `json:"method"` // a GET endpoint also serves HEAD
 	Path     string     `json:"path"`
 	Metadata M          `json:"metadata"`
 	When     *Condition `json:"when,omitzero"`
@@ -54,7 +53,7 @@ type Entry[M any] struct {
 
 type Inventory[M any] struct {
 	SchemaVersion int             `json:"schema_version"`
-	Unmatched     *UnmatchedEntry `json:"unmatched,omitzero"` // nil: the router's plain 404 and 405
+	Unmatched     *UnmatchedEntry `json:"unmatched,omitzero"` // nil: ServeMux's plain 404 and 405
 	Endpoints     []Entry[M]      `json:"endpoints"`
 }
 
@@ -68,8 +67,9 @@ type UnmatchedEntry struct {
 
 // Unmatched answers requests that match no enabled endpoint. Allowed lists
 // the methods enabled at the request's path in a fixed order (GET, HEAD,
-// POST, PUT, PATCH, DELETE, CONNECT, OPTIONS, TRACE): empty means no
-// endpoint has that path, otherwise the method is unsupported or unknown.
+// POST, PUT, PATCH, DELETE, CONNECT, OPTIONS, TRACE), HEAD included wherever
+// GET is: empty means no endpoint has that path, otherwise the method is
+// unsupported or unknown.
 // The application chooses the status and body. Disabled endpoints are not
 // installed, so requests for them are unmatched too.
 type Unmatched struct {
@@ -121,11 +121,14 @@ func CustomFactory(factory func() (http.Handler, error)) Endpoint {
 }
 
 type Registry[M any] struct {
-	compiler  Compiler[M]
-	global    []Stage
-	mux       *chi.Mux
+	compiler Compiler[M]
+	global   []Stage
+	// mux serves enabled endpoints. declared holds every pattern, disabled
+	// ones too, so a conflict panics whichever conditions are enabled.
+	mux       *http.ServeMux
+	declared  *http.ServeMux
+	patterns  map[string]bool // patterns installed on mux
 	entries   []Entry[M]
-	keys      map[string]bool
 	unmatched Unmatched
 	handler   http.Handler
 }
@@ -140,47 +143,31 @@ func New[M any](compiler Compiler[M], global ...Stage) *Registry[M] {
 	return &Registry[M]{
 		compiler: compiler,
 		global:   slices.Clone(global),
-		mux:      chi.NewRouter(),
-		keys:     map[string]bool{},
+		mux:      http.NewServeMux(),
+		declared: http.NewServeMux(),
+		patterns: map[string]bool{},
 	}
 }
 
-func (r *Registry[M]) Handle(spec Spec[M], endpoint Endpoint) { r.register(spec, endpoint, false) }
-
-// Mount delegates the exact path, its trailing-slash form, and descendants to
-// the handler without stripping URL.Path. Supported protocol methods and inner
-// routes are opaque. Mount paths must be literal, without a trailing slash.
-func (r *Registry[M]) Mount(spec Spec[M], endpoint Endpoint) { r.register(spec, endpoint, true) }
-
-func (r *Registry[M]) register(spec Spec[M], ep Endpoint, mount bool) {
+// Handle registers an endpoint. Its method and path become a net/http.ServeMux
+// pattern; see pathPattern for the path rules.
+func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 	if r.handler != nil {
 		panic("httpregistry: registration is frozen")
 	}
 	if ep.factory == nil {
 		panic("httpregistry: missing endpoint")
 	}
-	params, shape, rest := pathShape(spec.Path)
-	if mount {
-		if spec.Method != "" || len(params) != 0 || strings.HasSuffix(spec.Path, "/") {
-			panic("httpregistry: mounts require a literal path, no method or trailing slash")
-		}
-		if ep.description.Binding != nil {
-			panic("httpregistry: cannot mount an action binding")
-		}
-		ep.description.Kind = "mount"
-		ep.description.Gaps = []string{"mounted methods, inner routes, and transitive action calls are not inspected"}
-	} else if !validMethod(spec.Method) {
+	params := pathParams(spec.Path)
+	if !validMethod(spec.Method) {
 		panic("httpregistry: unsupported HTTP method")
 	}
-	key := spec.Method + " " + shape
-	if r.keys[key] {
-		panic("httpregistry: duplicate route " + key)
-	}
-	// Forbid mount overlap rather than silently shadowing declarations.
-	for _, entry := range r.entries {
-		if (mount && within(entry.Path, spec.Path)) || (entry.Kind == "mount" && within(spec.Path, entry.Path)) {
-			panic("httpregistry: overlapping mount " + spec.Path)
-		}
+	pattern := spec.Method + " " + pathPattern(spec.Path)
+	// ServeMux rejects duplicate and ambiguous patterns. Checking every
+	// declaration here, before the compiler runs, reports the conflict for
+	// the declaration that causes it.
+	if err := handlePattern(r.declared, pattern, http.NotFoundHandler()); err != nil {
+		panic(fmt.Sprintf("httpregistry: %s %s: %v", spec.Method, spec.Path, err))
 	}
 	if ep.description.Binding != nil && !sameStrings(params, ep.pathParams) {
 		panic("httpregistry: route placeholders and binding path inputs differ")
@@ -208,23 +195,11 @@ func (r *Registry[M]) register(spec Spec[M], ep Endpoint, mount bool) {
 		if handler == nil {
 			panic("httpregistry: handler factory returned nil")
 		}
-		h := limitBody(spec.MaxBodyBytes, wrap(handler, stages))
-		if rest != "" {
-			// The router names a trailing wildcard "*". Alias it before any
-			// stage runs, so PathParam reads every placeholder by its name.
-			h = restAlias(rest, h)
-		}
-		h = recordMatch(spec.Path, h)
-		switch {
-		case mount:
-			r.mux.Mount(spec.Path, h)
-		case rest != "":
-			r.mux.Method(spec.Method, strings.TrimSuffix(spec.Path, "{"+rest+"...}")+"*", h)
-		default:
-			r.mux.Method(spec.Method, spec.Path, h)
-		}
+		// declared accepted the pattern alongside every other declaration,
+		// and mux holds a subset of them, so this cannot fail.
+		r.mux.Handle(pattern, recordMatch(spec.Path, limitBody(spec.MaxBodyBytes, wrap(handler, stages))))
+		r.patterns[pattern] = true
 	}
-	r.keys[key] = true
 	r.entries = append(r.entries, Entry[M]{
 		Spec:        spec,
 		Description: ep.description,
@@ -233,7 +208,7 @@ func (r *Registry[M]) register(spec Spec[M], ep Endpoint, mount bool) {
 	})
 }
 
-// SetUnmatched replaces the router's plain 404 and 405 replies with an
+// SetUnmatched replaces ServeMux's plain 404 and 405 replies with an
 // application handler, inside the global stages. It may be set once,
 // before Handler is called.
 func (r *Registry[M]) SetUnmatched(u Unmatched) {
@@ -254,14 +229,12 @@ func (r *Registry[M]) SetUnmatched(u Unmatched) {
 func (r *Registry[M]) Handler() http.Handler {
 	if r.handler == nil {
 		if handle := r.unmatched.Handle; handle != nil {
-			mux := r.mux
-			reply := limitBody(r.unmatched.MaxBodyBytes, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				handle(w, req, allowedMethods(mux, req))
-			})).ServeHTTP
-			// The router sends unknown methods to its 405 handler even when
-			// no endpoint has the path; allowed then tells the cases apart.
-			mux.NotFound(reply)
-			mux.MethodNotAllowed(reply)
+			// A method-less "/" is less specific than every endpoint pattern,
+			// so it receives exactly the requests that would otherwise get
+			// ServeMux's 404 or 405.
+			r.mux.Handle("/", limitBody(r.unmatched.MaxBodyBytes, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				handle(w, req, r.allowedMethods(req))
+			})))
 		}
 		h := wrap(r.mux, r.global)
 		r.handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -273,11 +246,12 @@ func (r *Registry[M]) Handler() http.Handler {
 
 type matchKey struct{}
 
-// MatchedPath returns the declared path of the endpoint or mount serving r,
-// such as "/items/{id}", to log requests by route instead of by URL. A
-// global stage reads it after the next handler returns; routing happens
-// inside the global stages. It is empty for unmatched requests and before
-// routing.
+// MatchedPath returns the declared path of the endpoint serving r, such as
+// "/items/{id}", to log requests by route instead of by URL. A global stage
+// reads it after the next handler returns; routing happens inside the global
+// stages. It is empty for unmatched requests and before routing. Unlike
+// r.Pattern, it reaches stages whose request was replaced by an inner stage's
+// WithContext.
 func MatchedPath(r *http.Request) string {
 	if path, ok := r.Context().Value(matchKey{}).(*string); ok {
 		return *path
@@ -298,19 +272,15 @@ func recordMatch(path string, next http.Handler) http.Handler {
 
 var methods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "OPTIONS", "TRACE"}
 
-// allowedMethods asks the router which methods it would route for the
-// request's path, routing on the same escaped or unescaped form it does.
-func allowedMethods(mux *chi.Mux, r *http.Request) []string {
-	path := r.URL.RawPath
-	if path == "" {
-		path = r.URL.Path
-	}
-	if path == "" {
-		path = "/"
-	}
+// allowedMethods asks the mux which endpoint, if any, would serve the request
+// under each method, skipping the unmatched catch-all. A method that ServeMux
+// would redirect to an endpoint counts, as it does in ServeMux's own Allow.
+func (r *Registry[M]) allowedMethods(req *http.Request) []string {
 	allowed := []string{}
+	probe := req.Clone(req.Context())
 	for _, m := range methods {
-		if mux.Find(chi.NewRouteContext(), m, path) != "" {
+		probe.Method = m
+		if _, pattern := r.mux.Handler(probe); r.patterns[pattern] {
 			allowed = append(allowed, m)
 		}
 	}
@@ -343,23 +313,31 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		}
 		return strings.Compare(a.Method, b.Method)
 	})
-	inventory := Inventory[M]{SchemaVersion: 2, Endpoints: entries}
+	inventory := Inventory[M]{SchemaVersion: 3, Endpoints: entries}
 	if r.unmatched.Handle != nil {
 		inventory.Unmatched = &UnmatchedEntry{Name: r.unmatched.Name, Stages: stageNames(r.global), MaxBodyBytes: r.unmatched.MaxBodyBytes}
 	}
 	return inventory
 }
 
-// PathParam reads an endpoint's matched path parameter without exposing the router.
-func PathParam(r *http.Request, name string) string { return chi.URLParam(r, name) }
+// PathParam reads an endpoint's matched path parameter. It is r.PathValue.
+func PathParam(r *http.Request, name string) string { return r.PathValue(name) }
 
-func restAlias(name string, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if rctx := chi.RouteContext(r.Context()); rctx != nil {
-			rctx.URLParams.Add(name, rctx.URLParam("*"))
+// handlePattern registers a pattern, returning ServeMux's panic as an error.
+// A conflict's explanation names both patterns; the registration sites it
+// also names are always this file, so they are dropped.
+func handlePattern(mux *http.ServeMux, pattern string, h http.Handler) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			msg := fmt.Sprint(p)
+			if _, explanation, ok := strings.Cut(msg, ":\n"); ok {
+				msg = strings.ReplaceAll(explanation, "\n", " ")
+			}
+			err = errors.New(strings.TrimSpace(msg))
 		}
-		next.ServeHTTP(w, r)
-	})
+	}()
+	mux.Handle(pattern, h)
+	return nil
 }
 
 // limitBody caps what the handler and its stages can read. Reading past the
@@ -405,23 +383,6 @@ func validateStages(stages []Stage) {
 		}
 	}
 }
-func within(path, prefix string) bool {
-	// A placeholder can intersect a literal mount prefix too, and a trailing
-	// placeholder intersects every prefix below its parent.
-	parts, base := strings.Split(path, "/"), strings.Split(prefix, "/")
-	for i, p := range base {
-		if i >= len(parts) {
-			return false
-		}
-		if strings.HasSuffix(parts[i], "...}") {
-			return true
-		}
-		if parts[i] != p && !strings.HasPrefix(parts[i], "{") {
-			return false
-		}
-	}
-	return true
-}
 func validMethod(s string) bool { return slices.Contains(methods, s) }
 func sameStrings(a, b []string) bool {
 	a = slices.Clone(a)
@@ -431,40 +392,48 @@ func sameStrings(a, b []string) bool {
 	return slices.Equal(a, b)
 }
 
-// Only literal segments, whole-segment {name} placeholders, and a final
-// {name...} placeholder are supported. This keeps binding coverage and
-// duplicate detection unambiguous. rest names the final placeholder, if any.
-func pathShape(path string) (names []string, shape, rest string) {
-	if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "?#*") || strings.Contains(path, "//") {
+// pathPattern accepts literal segments, whole-segment {name} placeholders,
+// and a final {name...} placeholder, which keeps binding coverage and the
+// inventory unambiguous. A path ending in "/" matches only itself, as other
+// paths do, rather than serving as a ServeMux subtree.
+func pathPattern(path string) string {
+	pathParams(path)
+	if strings.HasSuffix(path, "/") {
+		return path + "{$}"
+	}
+	return path
+}
+
+// pathParams validates path and returns its placeholder names.
+func pathParams(path string) []string {
+	if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "?#* \t") || strings.Contains(path, "//") {
 		panic("httpregistry: invalid path " + path)
 	}
+	var names []string
 	parts := strings.Split(path, "/")
 	for i, p := range parts {
-		if strings.ContainsAny(p, "{}") {
-			if len(p) < 3 || p[0] != '{' || p[len(p)-1] != '}' {
+		if !strings.ContainsAny(p, "{}") {
+			continue
+		}
+		if len(p) < 3 || p[0] != '{' || p[len(p)-1] != '}' {
+			panic("httpregistry: invalid placeholder")
+		}
+		name, isRest := strings.CutSuffix(p[1:len(p)-1], "...")
+		if isRest && i != len(parts)-1 {
+			panic("httpregistry: {name...} must be the final segment")
+		}
+		if name == "" || name[0] >= '0' && name[0] <= '9' {
+			panic("httpregistry: invalid placeholder")
+		}
+		for _, c := range name {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
 				panic("httpregistry: invalid placeholder")
-			}
-			name, isRest := strings.CutSuffix(p[1:len(p)-1], "...")
-			if isRest && i != len(parts)-1 {
-				panic("httpregistry: {name...} must be the final segment")
-			}
-			if name == "" {
-				panic("httpregistry: invalid placeholder")
-			}
-			for _, c := range name {
-				if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
-					panic("httpregistry: invalid placeholder")
-				}
-			}
-			if slices.Contains(names, name) {
-				panic("httpregistry: repeated placeholder")
-			}
-			names = append(names, name)
-			parts[i] = "{}"
-			if isRest {
-				parts[i], rest = "{...}", name
 			}
 		}
+		if slices.Contains(names, name) {
+			panic("httpregistry: repeated placeholder")
+		}
+		names = append(names, name)
 	}
-	return names, strings.Join(parts, "/"), rest
+	return names
 }

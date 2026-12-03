@@ -56,7 +56,7 @@ func TestRegistryPolicyAndRouting(t *testing.T) {
 	require.Equal(t, "43", request(h, "GET", "/public/43", "").Body.String())
 	require.Equal(t, 404, request(h, "GET", "/off/1", "").Code)
 	require.Equal(t, 405, request(h, "POST", "/public/43", "").Code)
-	require.Equal(t, 405, request(h, "HEAD", "/public/43", "").Code) // preserve explicit-method routing
+	require.Equal(t, 200, request(h, "HEAD", "/public/43", "").Code) // GET also serves HEAD
 	require.Equal(t, 404, request(h, "GET", "/public/43/", "").Code)
 	inv := r.Inventory()
 	require.Len(t, inv.Endpoints, 3)
@@ -70,22 +70,34 @@ func TestRegistryPolicyAndRouting(t *testing.T) {
 	require.False(t, r.Inventory().Endpoints[0].Enabled)
 	require.Equal(t, "test-auth", r.Inventory().Endpoints[1].Stages[0])
 }
-func TestMountBoundaryAndPolicy(t *testing.T) {
+func TestServeMuxPathBehavior(t *testing.T) {
 	r := httpregistry.New(compiler)
-	r.Mount(httpregistry.Spec[metadata]{Path: "/protocol"}, httpregistry.Custom(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, r.URL.Path) })))
+	echo := httpregistry.Custom(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		fmt.Fprintf(w, "%s|%s", req.Method, httpregistry.PathParam(req, "id"))
+	}))
+	public := metadata{Public: true}
+	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/", Metadata: public}, echo)
+	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/dir/", Metadata: public}, echo)
+	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/items/{id}", Metadata: public}, echo)
+	r.Handle(httpregistry.Spec[metadata]{Method: "HEAD", Path: "/items/{id}", Metadata: public}, httpregistry.Custom(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Head", "explicit")
+	})))
 	h := r.Handler()
-	for _, path := range []string{"/protocol", "/protocol/", "/protocol/child"} {
-		require.Equal(t, 401, request(h, "POST", path, "").Code)
-		req := httptest.NewRequest("POST", path, nil)
-		req.Header.Set("Authorization", "test")
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, req)
-		require.Equal(t, path, w.Body.String())
-	}
-	require.Equal(t, 404, request(h, "POST", "/protocol-other", "").Code)
-	require.Equal(t, "mount", r.Inventory().Endpoints[0].Kind)
-	require.NotEmpty(t, r.Inventory().Endpoints[0].Gaps)
+	// A path ending in "/" matches only itself, the root included.
+	require.Equal(t, "GET|", request(h, "GET", "/", "").Body.String())
+	require.Equal(t, 404, request(h, "GET", "/other", "").Code)
+	require.Equal(t, "GET|", request(h, "GET", "/dir/", "").Body.String())
+	require.Equal(t, 404, request(h, "GET", "/dir/x", "").Code)
+	// Placeholder values are decoded; an encoded slash stays in one segment.
+	require.Equal(t, "GET|a/b", request(h, "GET", "/items/a%2Fb", "").Body.String())
+	// An explicit HEAD endpoint takes precedence over GET's implicit HEAD.
+	require.Equal(t, "explicit", request(h, "HEAD", "/items/1", "").Header().Get("X-Head"))
+	// ServeMux redirects unclean paths before any endpoint stage runs.
+	w := request(h, "GET", "/x/../items/1", "")
+	require.Equal(t, 307, w.Code)
+	require.Equal(t, "/items/1", w.Header().Get("Location"))
 }
+
 func TestInvalidRegistrations(t *testing.T) {
 	ep := httpregistry.Custom(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	for _, tc := range []struct {
@@ -100,9 +112,26 @@ func TestInvalidRegistrations(t *testing.T) {
 			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/{a}"}, ep)
 			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/{b}"}, ep)
 		}},
-		{"mount-overlap", func(r *httpregistry.Registry[metadata]) {
-			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/m/a"}, ep)
-			r.Mount(httpregistry.Spec[metadata]{Path: "/m"}, ep)
+		{"ambiguous", func(r *httpregistry.Registry[metadata]) {
+			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a/{x}"}, ep)
+			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/{y}/b"}, ep)
+		}},
+		{"disabled-conflict", func(r *httpregistry.Registry[metadata]) {
+			off := &httpregistry.Condition{Name: "off"}
+			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a", When: off}, ep)
+			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a"}, ep)
+		}},
+		{"unknown-method", func(r *httpregistry.Registry[metadata]) {
+			r.Handle(httpregistry.Spec[metadata]{Method: "PROPFIND", Path: "/a"}, ep)
+		}},
+		{"digit-placeholder", func(r *httpregistry.Registry[metadata]) {
+			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/{1x}"}, ep)
+		}},
+		{"host", func(r *httpregistry.Registry[metadata]) {
+			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "example.com/a"}, ep)
+		}},
+		{"exact-marker", func(r *httpregistry.Registry[metadata]) {
+			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a/{$}"}, ep)
 		}},
 		{"missing-method", func(r *httpregistry.Registry[metadata]) { r.Handle(httpregistry.Spec[metadata]{Path: "/a"}, ep) }},
 		{"unsupported-pattern", func(r *httpregistry.Registry[metadata]) {
@@ -118,14 +147,6 @@ func TestInvalidRegistrations(t *testing.T) {
 			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a/{x...}"}, ep)
 			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a/{y...}"}, ep)
 		}},
-		{"rest-overlaps-mount", func(r *httpregistry.Registry[metadata]) {
-			r.Mount(httpregistry.Spec[metadata]{Path: "/m/a/b"}, ep)
-			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/m/{rest...}"}, ep)
-		}},
-		{"mount-below-rest", func(r *httpregistry.Registry[metadata]) {
-			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/{rest...}"}, ep)
-			r.Mount(httpregistry.Spec[metadata]{Path: "/m/a"}, ep)
-		}},
 		{"missing-target", func(r *httpregistry.Registry[metadata]) {
 			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a"}, httpregistry.Endpoint{})
 		}},
@@ -133,6 +154,12 @@ func TestInvalidRegistrations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) { require.Panics(t, func() { tc.register(httpregistry.New(compiler)) }) })
 	}
 	require.Panics(t, func() { httpregistry.New[metadata](nil) })
+	// Conflicts name both declarations without ServeMux's registration sites.
+	require.PanicsWithValue(t, "httpregistry: GET /{b}: GET /{b} matches the same requests as GET /{a}", func() {
+		r := httpregistry.New(compiler)
+		r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/{a}"}, ep)
+		r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/{b}"}, ep)
+	})
 	require.Panics(t, func() {
 		r := httpregistry.New(func(httpregistry.Spec[metadata]) ([]httpregistry.Stage, error) { return nil, fmt.Errorf("bad policy") })
 		r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a"}, ep)
@@ -172,15 +199,15 @@ func TestCustomFactoriesOnlyConstructEnabledEndpoints(t *testing.T) {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ready") }), nil
 	})
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/off", When: &httpregistry.Condition{Name: "off"}}, endpoint)
-	r.Mount(httpregistry.Spec[metadata]{Path: "/off-mount", When: &httpregistry.Condition{Name: "off"}}, endpoint)
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/off-post", When: &httpregistry.Condition{Name: "off"}}, endpoint)
 	require.Zero(t, calls)
 	require.Len(t, r.Inventory().Endpoints, 2)
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/on", Metadata: metadata{Public: true}}, endpoint)
-	r.Mount(httpregistry.Spec[metadata]{Path: "/on-mount", Metadata: metadata{Public: true}}, endpoint)
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/on-post", Metadata: metadata{Public: true}}, endpoint)
 	require.Equal(t, 2, calls)
 	h := r.Handler()
 	require.Equal(t, "ready", request(h, "GET", "/on", "").Body.String())
-	require.Equal(t, "ready", request(h, "POST", "/on-mount/child", "").Body.String())
+	require.Equal(t, "ready", request(h, "POST", "/on-post", "").Body.String())
 	require.Equal(t, 404, request(h, "GET", "/off", "").Code)
 	require.Equal(t, 2, calls) // serving and inventory reads do not reconstruct handlers
 	require.Panics(t, func() { httpregistry.CustomFactory(nil) })
@@ -216,7 +243,7 @@ func TestUnmatchedRequests(t *testing.T) {
 	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/items/{id}", When: &httpregistry.Condition{Name: "off"}}, ok)
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/off", When: &httpregistry.Condition{Name: "off"}}, ok)
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/private"}, ok)
-	r.Mount(httpregistry.Spec[metadata]{Path: "/protocol", Metadata: metadata{Public: true}}, ok)
+	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/files/{id}/{name...}", Metadata: metadata{Public: true}}, ok)
 	require.Nil(t, r.Inventory().Unmatched)
 	r.SetUnmatched(httpregistry.Unmatched{Name: "test-unmatched", Handle: func(w http.ResponseWriter, req *http.Request, allowed []string) {
 		replies = append(replies, reply{req.URL.Path, allowed})
@@ -230,16 +257,13 @@ func TestUnmatchedRequests(t *testing.T) {
 	}{
 		{"GET", "/missing", []string{}},
 		{"GET", "/items/1/", []string{}},
-		{"GET", "/off", []string{}},                         // disabled endpoints are not installed
-		{"POST", "/items/1", []string{"GET", "DELETE"}},     // the disabled POST is not allowed
-		{"HEAD", "/items/1", []string{"GET", "DELETE"}},     // GET does not imply HEAD
-		{"PROPFIND", "/items/1", []string{"GET", "DELETE"}}, // unknown to the router
+		{"GET", "/off", []string{}},                                 // disabled endpoints are not installed
+		{"POST", "/items/1", []string{"GET", "HEAD", "DELETE"}},     // the disabled POST is not allowed; GET implies HEAD
+		{"PROPFIND", "/items/1", []string{"GET", "HEAD", "DELETE"}}, // a method no endpoint declares
 		{"PROPFIND", "/missing", []string{}},
 		{"GET", "/items/a%2Fb/x", []string{}},
-		{"POST", "/items/a%2Fb", []string{"GET", "DELETE"}}, // routed on the escaped path, as the router does
-		// The router refuses methods it does not know before routing, even
-		// under a mount, which itself accepts every method.
-		{"PROPFIND", "/protocol/any", []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "OPTIONS", "TRACE"}},
+		{"POST", "/items/a%2Fb", []string{"GET", "HEAD", "DELETE"}}, // an encoded slash stays in one segment
+		{"POST", "/files/7", []string{"GET", "HEAD"}},               // as ServeMux's own 405: GET redirects to /files/7/
 	} {
 		replies = nil
 		w := request(h, tc.method, tc.path, "")
@@ -248,13 +272,15 @@ func TestUnmatchedRequests(t *testing.T) {
 		require.Len(t, replies, 1)
 		require.Equal(t, tc.allowed, replies[0].allowed, "%s %s", tc.method, tc.path)
 	}
-	// Matched requests, including endpoint policy refusals and mounts, never
-	// reach the unmatched handler.
+	// Matched requests, including endpoint policy refusals, implicit HEAD, and
+	// ServeMux's redirects, never reach the unmatched handler.
 	replies = nil
 	require.Equal(t, "ok", request(h, "GET", "/items/1", "").Body.String())
+	require.Equal(t, 200, request(h, "HEAD", "/items/1", "").Code)
 	require.Equal(t, "ok", request(h, "GET", "/items/a%2Fb", "").Body.String())
 	require.Equal(t, 401, request(h, "GET", "/private", "").Code)
-	require.Equal(t, "ok", request(h, "DELETE", "/protocol/any", "").Body.String())
+	require.Equal(t, 307, request(h, "GET", "/files/7", "").Code)
+	require.Equal(t, 307, request(h, "GET", "/x/../items/1", "").Code)
 	require.Empty(t, replies)
 
 	inv := r.Inventory()
@@ -275,14 +301,14 @@ func TestUnmatchedDeclarations(t *testing.T) {
 		r.SetUnmatched(httpregistry.Unmatched{Name: "x", Handle: handle})
 		r.SetUnmatched(httpregistry.Unmatched{Name: "y", Handle: handle})
 	})
-	// Without a handler, the router's replies and the inventory's JSON are as before.
+	// Without a handler, ServeMux replies and the inventory has no unmatched entry.
 	r := httpregistry.New(compiler)
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a", Metadata: metadata{Public: true}}, httpregistry.Custom(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})))
 	h := r.Handler()
 	require.Equal(t, 404, request(h, "GET", "/missing", "").Code)
 	w := request(h, "POST", "/a", "")
 	require.Equal(t, 405, w.Code)
-	require.Equal(t, "GET", w.Header().Get("Allow"))
+	require.Equal(t, "GET, HEAD", w.Header().Get("Allow"))
 	data, err := json.Marshal(r.Inventory())
 	require.NoError(t, err)
 	require.NotContains(t, string(data), "unmatched")
@@ -318,7 +344,10 @@ func TestTrailingPlaceholder(t *testing.T) {
 	}
 	w := request(h, "GET", "/files/7/a/b.txt", "")
 	require.Equal(t, "a/b.txt", w.Header().Get("X-Name"))
-	require.Equal(t, 404, request(h, "GET", "/files/7", "").Code)
+	// ServeMux redirects the bare parent of a {name...} path.
+	w = request(h, "GET", "/files/7", "")
+	require.Equal(t, 307, w.Code)
+	require.Equal(t, "/files/7/", w.Header().Get("Location"))
 	require.Equal(t, 405, request(h, "POST", "/files/7/a", "").Code)
 	inv := r.Inventory()
 	require.Equal(t, "/files/{id}/{name...}", inv.Endpoints[1].Path)
@@ -338,14 +367,15 @@ func TestMatchedPath(t *testing.T) {
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/items/{id}", Metadata: metadata{Public: true}}, ok)
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/private"}, ok)
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/files/{name...}", Metadata: metadata{Public: true}}, ok)
-	r.Mount(httpregistry.Spec[metadata]{Path: "/protocol", Metadata: metadata{Public: true}}, ok)
 	h := r.Handler()
-	for _, path := range []string{"/items/1", "/private", "/files/a/b", "/protocol/x", "/missing"} {
+	for _, path := range []string{"/items/1", "/private", "/files/a/b", "/missing"} {
 		request(h, "GET", path, "")
 	}
+	request(h, "HEAD", "/items/1", "")
 	request(h, "POST", "/items/1", "")
-	// A stage's refusal still names the route; unmatched requests name none.
-	require.Equal(t, []string{"/items/{id}", "/private", "/files/{name...}", "/protocol", "", ""}, matched)
+	// A stage's refusal still names the route, and HEAD names the GET route;
+	// unmatched requests name none.
+	require.Equal(t, []string{"/items/{id}", "/private", "/files/{name...}", "", "/items/{id}", ""}, matched)
 	require.Empty(t, httpregistry.MatchedPath(httptest.NewRequest("GET", "/items/1", nil)))
 }
 
@@ -369,7 +399,7 @@ func TestBodyLimits(t *testing.T) {
 	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/small", MaxBodyBytes: 8}, readBody)
 	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/unlimited"}, readBody)
 	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/off", MaxBodyBytes: 4, When: &httpregistry.Condition{Name: "off"}}, readBody)
-	r.Mount(httpregistry.Spec[metadata]{Path: "/protocol", MaxBodyBytes: 8}, readBody)
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/files/{name...}", MaxBodyBytes: 8}, readBody)
 	r.SetUnmatched(httpregistry.Unmatched{Name: "unmatched", Handle: func(w http.ResponseWriter, req *http.Request, _ []string) {
 		readHandler(w, req)
 	}, MaxBodyBytes: 8})
@@ -383,7 +413,7 @@ func TestBodyLimits(t *testing.T) {
 	}{
 		{"/small", 8, "8"}, {"/small", 9, ""},
 		{"/unlimited", 4096, "4096"},
-		{"/protocol/inner", 8, "8"}, {"/protocol/inner", 9, ""},
+		{"/files/inner", 8, "8"}, {"/files/inner", 9, ""},
 		{"/missing", 8, "8"}, {"/missing", 9, ""},
 	} {
 		w := request(h, "POST", tc.path, strings.Repeat("x", tc.size))
@@ -400,11 +430,11 @@ func TestBodyLimits(t *testing.T) {
 	for _, e := range inv.Endpoints {
 		got[e.Path] = e.MaxBodyBytes
 	}
-	require.Equal(t, map[string]int64{"/small": 8, "/unlimited": 0, "/off": 4, "/protocol": 8}, got)
+	require.Equal(t, map[string]int64{"/small": 8, "/unlimited": 0, "/off": 4, "/files/{name...}": 8}, got)
 	require.Equal(t, int64(8), inv.Unmatched.MaxBodyBytes)
 	data, err := json.Marshal(inv)
 	require.NoError(t, err)
-	require.Contains(t, string(data), `"schema_version":2`)
+	require.Contains(t, string(data), `"schema_version":3`)
 	require.Contains(t, string(data), `"max_body_bytes":8`)
 	require.Contains(t, string(data), `"max_body_bytes":0`)
 }

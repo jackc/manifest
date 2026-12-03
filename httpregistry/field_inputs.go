@@ -60,7 +60,7 @@ func FieldInputs[P any](source string, options ...FieldOption) (inputs []Input, 
 		zero = append(zero, field)
 	}
 	if adjust.path != nil {
-		names, _, _ := pathShape(*adjust.path)
+		names := pathParams(*adjust.path)
 		for _, name := range names {
 			i := slices.IndexFunc(inputs, func(in Input) bool { return in.Name == name })
 			if i < 0 {

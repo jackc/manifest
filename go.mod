@@ -3,7 +3,6 @@ module github.com/jackc/manifest
 go 1.27.2
 
 require (
-	github.com/go-chi/chi/v5 v5.3.2
 	github.com/google/jsonschema-go v0.4.3
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/stretchr/testify v1.12.1
