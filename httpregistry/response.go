@@ -19,6 +19,7 @@ import (
 // http.ResponseController reaches the wrapped writer's other methods.
 type responseWriter struct {
 	http.ResponseWriter
+	req    *http.Request
 	st     *requestState
 	limit  int64
 	status int // the status the handler chose, 0 until it chooses one
@@ -137,9 +138,23 @@ func (w *responseWriter) send(final bool) error {
 		w.status = http.StatusOK
 	}
 	h := w.Header()
-	w.policy().applyCacheControl(h)
+	policy := w.policy()
+	policy.applyCacheControl(h)
 	if final {
-		if h.Get("Content-Length") == "" && bodyAllowed(w.status) {
+		// A handler may write nothing for HEAD, leaving the length and
+		// content of the GET response unknown.
+		headEmpty := w.req.Method == http.MethodHead && w.buf.Len() == 0
+		if w.status == http.StatusOK && (w.req.Method == http.MethodGet || w.req.Method == http.MethodHead) {
+			if policy.ETag == ETagContent && !headEmpty && h.Get("ETag") == "" {
+				h.Set("ETag", contentETag(w.buf.Bytes()))
+			}
+			if inm := w.req.Header.Values("If-None-Match"); len(inm) > 0 && noneMatchFails(inm, h.Get("ETag")) {
+				w.status = http.StatusNotModified
+				w.buf = bytes.Buffer{}
+				notModifiedHeaders(h)
+			}
+		}
+		if h.Get("Content-Length") == "" && bodyAllowed(w.status) && !headEmpty {
 			h.Set("Content-Length", strconv.Itoa(w.buf.Len()))
 		}
 	} else {

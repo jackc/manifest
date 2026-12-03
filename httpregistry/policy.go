@@ -41,6 +41,17 @@ const (
 	CacheHandler CacheMode = "handler"
 )
 
+// ETagMode decides where a buffered response's ETag comes from.
+type ETagMode string
+
+const (
+	// ETagContent sets a strong ETag from a SHA-256 of the body on a
+	// buffered 200 response to GET or HEAD that has none.
+	ETagContent ETagMode = "content"
+	// ETagHandler uses only an ETag the handler set.
+	ETagHandler ETagMode = "handler"
+)
+
 // CacheControl is a Cache-Control policy. Value is required for CacheFixed
 // and CacheDefault and must be empty for CacheHandler.
 type CacheControl struct {
@@ -53,6 +64,10 @@ type CacheControl struct {
 type ResponsePolicy struct {
 	Buffer       BufferMode   `json:"buffer"`
 	CacheControl CacheControl `json:"cache_control"`
+	// ETag decides where the ETag comes from. In either mode, a buffered
+	// 200 response to GET or HEAD whose ETag matches If-None-Match is sent
+	// as 304 Not Modified.
+	ETag ETagMode `json:"etag"`
 }
 
 // Library defaults, used for Config fields left zero.
@@ -64,6 +79,7 @@ const (
 var defaultResponse = ResponsePolicy{
 	Buffer:       Buffered,
 	CacheControl: CacheControl{Mode: CacheDefault, Value: "private, no-cache"},
+	ETag:         ETagContent,
 }
 
 // resolveRequest fills p's zero fields from defaults and validates the
@@ -90,6 +106,14 @@ func resolveResponse(p, defaults ResponsePolicy) ResponsePolicy {
 			panic("httpregistry: cache control value requires a mode")
 		}
 		p.CacheControl = defaults.CacheControl
+	}
+	if p.ETag == "" {
+		p.ETag = defaults.ETag
+	}
+	switch p.ETag {
+	case ETagContent, ETagHandler:
+	default:
+		panic(fmt.Sprintf("httpregistry: unknown etag mode %q", p.ETag))
 	}
 	switch p.Buffer {
 	case Buffered, Streaming:
