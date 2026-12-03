@@ -76,7 +76,8 @@ type Unmatched struct {
 // Endpoint is constructed by Custom, CustomFactory, or Bind. Its executable and
 // descriptive parts cannot be changed independently by registration callers.
 type Endpoint struct {
-	handler     http.Handler
+	// factory builds the handler; registration calls it only for enabled
+	// endpoints. Custom and Bind wrap a handler they already hold.
 	factory     func() http.Handler
 	description Description
 	pathParams  []string
@@ -88,7 +89,7 @@ func Custom(handler http.Handler) Endpoint {
 		panic("httpregistry: nil handler")
 	}
 	return Endpoint{
-		handler: handler,
+		factory: func() http.Handler { return handler },
 		description: Description{
 			Kind: "custom",
 			Gaps: []string{"handler internals and transitive action calls are not inspected"},
@@ -148,7 +149,7 @@ func (r *Registry[M]) register(spec Spec[M], ep Endpoint, mount bool) {
 	if r.handler != nil {
 		panic("httpregistry: registration is frozen")
 	}
-	if ep.handler == nil && ep.factory == nil {
+	if ep.factory == nil {
 		panic("httpregistry: missing endpoint")
 	}
 	params, shape, rest := pathShape(spec.Path)
@@ -192,13 +193,11 @@ func (r *Registry[M]) register(spec Spec[M], ep Endpoint, mount bool) {
 	enabled := spec.When == nil || spec.When.Enabled
 	names := append(stageNames(r.global), stageNames(stages)...)
 	if enabled {
-		if ep.factory != nil {
-			ep.handler = ep.factory()
-			if ep.handler == nil {
-				panic("httpregistry: handler factory returned nil")
-			}
+		handler := ep.factory()
+		if handler == nil {
+			panic("httpregistry: handler factory returned nil")
 		}
-		h := wrap(ep.handler, stages)
+		h := wrap(handler, stages)
 		if rest != "" {
 			// The router names a trailing wildcard "*". Alias it before any
 			// stage runs, so PathParam reads every placeholder by its name.

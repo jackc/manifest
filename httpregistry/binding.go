@@ -91,8 +91,9 @@ func Bind[D, P, R any](operation Operation[D, P, R], dependencies D, spec Bindin
 	}
 	plan := compileBinding(reflect.TypeFor[P](), spec)
 	description := plan.describe(operation.Name(), operation.Description())
+	handler := operationHandler(operation, dependencies, plan)
 	return Endpoint{
-		handler:    operationHandler(operation, dependencies, plan),
+		factory:    func() http.Handler { return handler },
 		pathParams: plan.pathNames,
 		description: Description{
 			Kind:    "action",
