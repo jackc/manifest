@@ -58,7 +58,7 @@ Disabled declarations remain in the inventory, with their prospective stages.
 
 Requests that match no enabled endpoint get `ServeMux`'s plain 404, or 405
 with an `Allow` header, unless `Config.Unmatched` (`Unmatched{Name, Handle,
-MaxBodyBytes}`) names an application handler. It receives the methods
+Request, Response}`) names an application handler. It receives the methods
 enabled at the request's path, as `ServeMux` would list them in `Allow`: none
 for an unknown path, otherwise the method is unsupported. `HEAD` is listed
 wherever `GET` is, and so is a `GET` that `ServeMux` would redirect to an
@@ -103,8 +103,9 @@ stages run, whatever the configuration. It:
    `X-Request-Id` of 1 to 64 characters from `[A-Za-z0-9._:-]` keeps that ID.
    Enable it only behind a proxy that sets or strips the header, since
    clients otherwise choose their own IDs;
-2. installs one response writer that records the status and body size for
-   every stage and handler, matched or not;
+2. installs one response writer for every stage and handler, matched or not.
+   It records the status and body size and holds or streams the response as
+   the response policy says (see [Request and response policies](#request-and-response-policies));
 3. recovers panics from global stages, endpoint stages, handlers, and the
    unmatched handler;
 4. passes a `RequestRecord` to `Config.Log`, if set, once the request finishes.
@@ -123,6 +124,7 @@ context and a `RequestRecord`:
 | `Bytes` | body bytes written |
 | `Duration` | from arrival until the record |
 | `Hijacked` | whether the handler hijacked the connection |
+| `Streamed` | whether the response was sent before the handler returned |
 | `Panic`, `Stack` | the recovered value, and its stack for every panic except `http.ErrAbortHandler` |
 | `Err` | the last error passed to `SetLogError(ctx, err)` |
 | `Attrs` | the `slog.Attr` values passed to `AddLogAttrs(ctx, …)`, in order |
@@ -137,14 +139,18 @@ registry's only tie to `log/slog` is the `slog.Attr` type of `Attrs`.
 
 ### Panics
 
-Informational responses (1xx other than 101) do not start the response.
+Informational responses (1xx other than 101) do not count as sending the
+response.
 
-- **Before the response starts:** the response headers are reset to those
-  present when the registry called the global stages. That drops anything a
-  stage or handler set, such as a cookie from an operation that did not finish,
-  and keeps `X-Request-Id`. `Config.Recovered` then writes the response; the
-  default is a plain-text 500. If `Recovered` writes nothing, the status is 500.
-- **After the response started, or after a hijack:** the registry panics with
+- **Before the response is sent:** anything buffered is discarded, and the
+  response headers are reset to those present when the registry called the
+  global stages. That drops a partial body and anything a stage or handler
+  set, such as a cookie from an operation that did not finish, and keeps
+  `X-Request-Id`. `Config.Recovered` then writes the response; the default is
+  a plain-text 500. If `Recovered` writes nothing, the status is 500. Because
+  responses are buffered by default, this covers a handler that fails part-way
+  through writing its body.
+- **After the response was sent (streamed), or after a hijack:** the registry panics with
   `http.ErrAbortHandler` once the record is written, so `net/http` aborts the
   connection without logging again. A client never takes a truncated response
   for a complete one.
@@ -203,19 +209,60 @@ handles IDs and recovery itself.
 - A recovered panic now answers with `Recovered`'s body instead of an empty
   500, and a panic after the response started aborts the connection.
 
-## Request body limits
+## Request and response policies
 
-`MaxBodyBytes` on a `Spec` or on `Unmatched` caps the request body of that
-endpoint or unmatched handler. Zero means no limit, and a negative
-limit panics. The compiler, the installed handler, and the inventory all see
-the declared value.
+Each `Spec` carries a `Request RequestPolicy` and a `Response ResponsePolicy`;
+so does `Unmatched`. `Config.Request` and `Config.Response` are the registry
+defaults. A zero field takes the registry default, and a zero `Config` field
+takes the library default. Defaults are resolved when an endpoint is
+registered, so the compiler, the installed handler, and the inventory all see
+the concrete values. Invalid values panic.
 
-For a positive limit, the registry wraps the body in `http.MaxBytesReader`
-before the endpoint's stages run, so stages, custom handlers, and bindings are
-all bounded. Zero installs no wrapper.
-Global stages run before routing and are not. Reading past the limit fails
-with `*http.MaxBytesError`; a handler that never reads the body is unaffected.
-A binding reports that error as an `InputError`.
+| Setting | Library default |
+|---|---|
+| `RequestPolicy.MaxBodyBytes` | 1 MiB |
+| `ResponsePolicy.Buffer` | `Buffered` |
+| `ResponsePolicy.CacheControl` | `{Mode: CacheDefault, Value: "private, no-cache"}` |
+| `Config.ResponseBufferBytes` | 1 MiB |
+
+Responses a `ServeMux` 404 or 405 produces, and anything sent before routing,
+take `Config.Response`.
+
+### Request body limit
+
+`MaxBodyBytes` is a positive byte count or `NoBodyLimit`. The registry wraps
+the body in `http.MaxBytesReader` before the endpoint's stages run, so stages,
+custom handlers, and bindings are all bounded; `NoBodyLimit` installs no
+wrapper. Global stages run before routing and are not bounded. Reading past
+the limit fails with `*http.MaxBytesError`; a handler that never reads the
+body is unaffected. A binding reports that error as an `InputError`.
+
+### Buffering
+
+A `Buffered` response is held until the handler returns, then sent whole with
+a `Content-Length` (unless the handler set one or the status has no body).
+A handler that fails part-way through can therefore still be answered with a
+complete error response, and headers set after writing still apply. The
+response is sent early, and the rest streamed, when the handler flushes,
+when the buffer passes `Config.ResponseBufferBytes`, or on a 101. A hijack is
+refused once anything is buffered. `io.Copy` into a buffered response goes
+through the buffer, so `sendfile` is not used.
+
+A `Streaming` response is sent as soon as the handler writes the status or
+body, and keeps the wrapped writer's `ReadFrom`. Declare it for event streams,
+large downloads, and handlers that manage their own flushing.
+
+### Cache-Control
+
+`CacheControl.Mode` is applied when the response is sent, including a
+recovered panic's response:
+
+- `CacheDefault` sets `Value` when the handler set no `Cache-Control`;
+- `CacheFixed` sets `Value`, replacing the handler's;
+- `CacheHandler` leaves the header to the handler and takes no `Value`.
+
+The default, `private, no-cache`, lets a browser keep a response but makes it
+revalidate every time, and keeps shared caches from storing it.
 
 ## Typed bindings
 
@@ -318,11 +365,12 @@ described only as custom: the inventory does not see which rules it applies.
 `Inventory()` returns a versioned snapshot sorted by path and method. Each entry
 contains full metadata, activation, effective ordered stages, target kind,
 executable binding details where available, explicit inspection gaps, and its
-body limit. When an unmatched handler is set, `unmatched` gives its
-name, stages, and body limit. At the top level, `request_log` names
-`Config.Log` (absent when there is none), `recovered` is `default` or
-`custom`, and `request_id` reports `Config.RequestID`. The schema
-version is 4.
+resolved `request` and `response` policies. When an unmatched handler is set,
+`unmatched` gives its name, stages, and policies. At the top level,
+`default_request`, `default_response`, and `response_buffer_bytes` report the
+resolved defaults, `request_log` names `Config.Log` (absent when there is
+none), `recovered` is `default` or `custom`, and `request_id` reports
+`Config.RequestID`. The schema version is 5.
 
 The registry establishes installed dispatch and wrapper construction. A binding
 establishes parameter mapping and its direct operation handle. Wrapper names,
@@ -347,5 +395,9 @@ limits, typed invocation, and snapshot isolation. Request handling tests cover
 request IDs and trusted incoming IDs, record contents, `SlogLog`'s attributes
 and levels, panics before and after the response starts, in global stages,
 after a hijack, and without a log, custom recovery responses, the response
-writer's optional interfaces, and the request configuration in the inventory. An architecture check rejects imports of other
+writer's optional interfaces, and the request configuration in the inventory.
+Response tests cover buffering, discarding a partial body on a panic, sending
+early on a flush or a full buffer, streaming endpoints and `ReadFrom`, hijacks
+after buffering, each `Cache-Control` mode, and policy resolution and
+validation. An architecture check rejects imports of other
 Manifest packages that have no approved exception.

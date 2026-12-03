@@ -2,52 +2,124 @@ package httpregistry
 
 import (
 	"bufio"
+	"bytes"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 )
 
-// responseWriter records the status and body size. It implements Flush,
-// FlushError, Hijack, and ReadFrom by delegating to the wrapped writer, and
-// Unwrap so http.ResponseController reaches the writer's other methods.
+// responseWriter is the one writer every stage and handler receives. A
+// buffered response is held until the handler returns, then sent whole; a
+// streaming one is sent as it is written. Sending applies the response policy
+// in force at that moment, which an endpoint sets when it is entered.
+//
+// It implements Flush, FlushError, Hijack, and ReadFrom itself and Unwrap so
+// http.ResponseController reaches the wrapped writer's other methods.
 type responseWriter struct {
 	http.ResponseWriter
-	status   int // final status sent, 0 until the response starts
-	bytes    int64
+	st     *requestState
+	limit  int64
+	status int // the status the handler chose, 0 until it chooses one
+	buf    bytes.Buffer
+	// sent is set once the status line and headers have been written to the
+	// wrapped writer; streamed when that happened before the handler
+	// returned.
+	sent     bool
+	streamed bool
 	hijacked bool
+	bytes    int64 // body bytes written to the wrapped writer
+}
+
+var errHijackBuffered = errors.New("httpregistry: cannot hijack after writing a buffered response")
+
+func (w *responseWriter) policy() ResponsePolicy {
+	w.st.mu.Lock()
+	defer w.st.mu.Unlock()
+	return w.st.policy
 }
 
 func (w *responseWriter) WriteHeader(code int) {
-	if w.status == 0 && !w.hijacked && (code >= 200 || code == http.StatusSwitchingProtocols) {
-		w.status = code
+	if w.sent || w.hijacked {
+		w.ResponseWriter.WriteHeader(code)
+		return
 	}
-	w.ResponseWriter.WriteHeader(code)
+	if code < 200 && code != http.StatusSwitchingProtocols {
+		// Informational responses go out at once and do not choose the
+		// status.
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
+	if w.status != 0 {
+		return // net/http also ignores a second status
+	}
+	w.status = code
+	if code == http.StatusSwitchingProtocols || w.policy().Buffer == Streaming {
+		w.send(false)
+	}
 }
 
 func (w *responseWriter) Write(p []byte) (int, error) {
-	w.started()
-	n, err := w.ResponseWriter.Write(p)
-	w.bytes += int64(n)
-	return n, err
+	if w.hijacked {
+		return w.ResponseWriter.Write(p)
+	}
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.sent {
+		n, err := w.ResponseWriter.Write(p)
+		w.bytes += int64(n)
+		return n, err
+	}
+	w.buf.Write(p)
+	if int64(w.buf.Len()) > w.limit {
+		if err := w.send(false); err != nil {
+			return len(p), err
+		}
+	}
+	return len(p), nil
 }
 
+// ReadFrom keeps sendfile for streaming responses: io.Copy uses the wrapped
+// writer's ReadFrom when it has one.
 func (w *responseWriter) ReadFrom(r io.Reader) (int64, error) {
-	w.started()
-	// io.Copy uses the wrapped writer's ReadFrom, such as sendfile, when it
-	// has one.
-	n, err := io.Copy(w.ResponseWriter, r)
-	w.bytes += n
-	return n, err
+	if w.status == 0 && !w.hijacked {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.sent || w.hijacked {
+		n, err := io.Copy(w.ResponseWriter, r)
+		w.bytes += n
+		return n, err
+	}
+	return io.Copy(writerOnly{w}, r)
 }
 
+// writerOnly hides ReadFrom, so io.Copy into a buffered response calls Write.
+type writerOnly struct{ io.Writer }
+
+// Flush sends a buffered response early: a handler that flushes wants the
+// client to see what it has written.
 func (w *responseWriter) Flush() { _ = w.FlushError() }
 
 func (w *responseWriter) FlushError() error {
-	w.started()
+	if !w.sent && !w.hijacked {
+		if w.status == 0 {
+			w.WriteHeader(http.StatusOK)
+		}
+		if !w.sent {
+			if err := w.send(false); err != nil {
+				return err
+			}
+		}
+	}
 	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 func (w *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if !w.sent && w.buf.Len() > 0 {
+		return nil, nil, errHijackBuffered
+	}
 	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
 	if err == nil {
 		w.hijacked = true
@@ -57,8 +129,46 @@ func (w *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 func (w *responseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-func (w *responseWriter) started() {
-	if w.status == 0 && !w.hijacked {
+// send writes the status, headers, and anything buffered to the wrapped
+// writer. final is true when the handler has returned, so the buffer holds
+// the whole body and its length is known.
+func (w *responseWriter) send(final bool) error {
+	if w.status == 0 {
 		w.status = http.StatusOK
 	}
+	h := w.Header()
+	w.policy().applyCacheControl(h)
+	if final {
+		if h.Get("Content-Length") == "" && bodyAllowed(w.status) {
+			h.Set("Content-Length", strconv.Itoa(w.buf.Len()))
+		}
+	} else {
+		w.streamed = true
+	}
+	w.sent = true
+	w.ResponseWriter.WriteHeader(w.status)
+	if w.buf.Len() == 0 {
+		return nil
+	}
+	n, err := w.ResponseWriter.Write(w.buf.Bytes())
+	w.bytes += int64(n)
+	w.buf = bytes.Buffer{}
+	return err
+}
+
+// finish sends a buffered response once the handler has returned.
+func (w *responseWriter) finish() {
+	if !w.sent && !w.hijacked {
+		_ = w.send(true)
+	}
+}
+
+// discard drops a response that has not been sent, for a recovered panic.
+func (w *responseWriter) discard() {
+	w.status = 0
+	w.buf = bytes.Buffer{}
+}
+
+func bodyAllowed(status int) bool {
+	return status >= 200 && status != http.StatusNoContent && status != http.StatusNotModified
 }

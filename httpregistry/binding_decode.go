@@ -83,7 +83,7 @@ func (plan *bindingPlan) decodeBody(w http.ResponseWriter, r *http.Request, para
 // DecodeJSONBody decodes a request body into dst by StrictJSON's rules, so
 // a custom handler accepts exactly what a binding would: one JSON object,
 // read in full, with no unknown members. A positive maxBytes bounds the
-// body; zero adds no limit beyond the endpoint's Spec.MaxBodyBytes, which
+// body; zero adds no limit beyond the endpoint's Spec.Request.MaxBodyBytes, which
 // the registry has already applied, and a negative limit panics. options follow the strict defaults and so can relax them, such
 // as json.RejectUnknownMembers(false) for a protocol whose documents may
 // carry extensions; the body must still be an object.

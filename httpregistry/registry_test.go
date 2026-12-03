@@ -286,7 +286,10 @@ func TestUnmatchedRequests(t *testing.T) {
 	require.Empty(t, replies)
 
 	inv := r.Inventory()
-	require.Equal(t, &httpregistry.UnmatchedEntry{Name: "test-unmatched", Stages: []string{"global-header"}}, inv.Unmatched)
+	require.Equal(t, "test-unmatched", inv.Unmatched.Name)
+	require.Equal(t, []string{"global-header"}, inv.Unmatched.Stages)
+	require.Equal(t, inv.DefaultRequest, inv.Unmatched.Request, "unset fields take the registry defaults")
+	require.Equal(t, inv.DefaultResponse, inv.Unmatched.Response)
 	inv.Unmatched.Stages[0] = "changed"
 	require.Equal(t, "global-header", r.Inventory().Unmatched.Stages[0])
 }
@@ -387,19 +390,22 @@ func TestBodyLimits(t *testing.T) {
 		fmt.Fprint(w, len(data))
 	})
 	readBody := httpregistry.Custom(readHandler)
+	limit := func(n int64) httpregistry.RequestPolicy { return httpregistry.RequestPolicy{MaxBodyBytes: n} }
 	var compiled []int64
 	r := httpregistry.New(func(spec httpregistry.Spec[metadata]) ([]httpregistry.Stage, error) {
-		compiled = append(compiled, spec.MaxBodyBytes)
+		compiled = append(compiled, spec.Request.MaxBodyBytes)
 		return nil, nil
 	}, httpregistry.Config{Unmatched: &httpregistry.Unmatched{Name: "unmatched", Handle: func(w http.ResponseWriter, req *http.Request, _ []string) {
 		readHandler(w, req)
-	}, MaxBodyBytes: 8}})
-	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/small", MaxBodyBytes: 8}, readBody)
-	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/unlimited"}, readBody)
-	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/off", MaxBodyBytes: 4, When: &httpregistry.Condition{Name: "off"}}, readBody)
-	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/files/{name...}", MaxBodyBytes: 8}, readBody)
-	// The compiler sees each declaration's limit.
-	require.Equal(t, []int64{8, 0, 4, 8}, compiled)
+	}, Request: limit(8)}})
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/small", Request: limit(8)}, readBody)
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/default"}, readBody)
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/unlimited", Request: limit(httpregistry.NoBodyLimit)}, readBody)
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/off", Request: limit(4), When: &httpregistry.Condition{Name: "off"}}, readBody)
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/files/{name...}", Request: limit(8)}, readBody)
+	// The compiler sees each declaration's resolved limit: zero takes the 1 MiB default.
+	const mib = 1 << 20
+	require.Equal(t, []int64{8, mib, httpregistry.NoBodyLimit, 4, 8}, compiled)
 	h := r.Handler()
 	for _, tc := range []struct {
 		path string
@@ -407,7 +413,8 @@ func TestBodyLimits(t *testing.T) {
 		want string
 	}{
 		{"/small", 8, "8"}, {"/small", 9, ""},
-		{"/unlimited", 4096, "4096"},
+		{"/default", mib, "1048576"}, {"/default", mib + 1, ""},
+		{"/unlimited", mib + 1, "1048577"},
 		{"/files/inner", 8, "8"}, {"/files/inner", 9, ""},
 		{"/missing", 8, "8"}, {"/missing", 9, ""},
 	} {
@@ -419,19 +426,35 @@ func TestBodyLimits(t *testing.T) {
 		}
 	}
 
-	// Every entry reports its own limit, disabled ones included.
+	// Every entry reports its own resolved limit, disabled ones included.
 	inv := r.Inventory()
 	got := map[string]int64{}
 	for _, e := range inv.Endpoints {
-		got[e.Path] = e.MaxBodyBytes
+		got[e.Path] = e.Request.MaxBodyBytes
 	}
-	require.Equal(t, map[string]int64{"/small": 8, "/unlimited": 0, "/off": 4, "/files/{name...}": 8}, got)
-	require.Equal(t, int64(8), inv.Unmatched.MaxBodyBytes)
+	require.Equal(t, map[string]int64{"/small": 8, "/default": mib, "/unlimited": httpregistry.NoBodyLimit, "/off": 4, "/files/{name...}": 8}, got)
+	require.Equal(t, int64(8), inv.Unmatched.Request.MaxBodyBytes)
+	require.Equal(t, int64(mib), inv.DefaultRequest.MaxBodyBytes)
 	data, err := json.Marshal(inv)
 	require.NoError(t, err)
-	require.Contains(t, string(data), `"schema_version":4`)
-	require.Contains(t, string(data), `"max_body_bytes":8`)
-	require.Contains(t, string(data), `"max_body_bytes":0`)
+	require.Contains(t, string(data), `"schema_version":5`)
+	require.Contains(t, string(data), `"request":{"max_body_bytes":8}`)
+	require.Contains(t, string(data), `"request":{"max_body_bytes":-1}`)
+}
+
+func TestRegistryBodyLimitDefault(t *testing.T) {
+	r := httpregistry.New(compiler, httpregistry.Config{Request: httpregistry.RequestPolicy{MaxBodyBytes: 4}})
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/", Metadata: metadata{Public: true}}, httpregistry.Custom(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.ReadAll(r.Body); err != nil {
+			w.WriteHeader(413)
+		}
+	})))
+	require.Equal(t, 413, request(r.Handler(), "POST", "/", "12345").Code)
+	require.Equal(t, int64(4), r.Inventory().Endpoints[0].Request.MaxBodyBytes)
+
+	none := httpregistry.New(compiler, httpregistry.Config{Request: httpregistry.RequestPolicy{MaxBodyBytes: httpregistry.NoBodyLimit}})
+	none.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/"}, httpregistry.Custom(http.NotFoundHandler()))
+	require.Equal(t, httpregistry.NoBodyLimit, none.Inventory().Endpoints[0].Request.MaxBodyBytes)
 }
 
 func TestBodyLimitWrapsEndpointStages(t *testing.T) {
@@ -447,17 +470,20 @@ func TestBodyLimitWrapsEndpointStages(t *testing.T) {
 			})
 		}}}, nil
 	}, httpregistry.Config{})
-	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/", MaxBodyBytes: 4}, httpregistry.Custom(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})))
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/", Request: httpregistry.RequestPolicy{MaxBodyBytes: 4}}, httpregistry.Custom(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})))
 	require.Equal(t, 413, request(r.Handler(), "POST", "/", "12345").Code)
 	require.Equal(t, 200, request(r.Handler(), "POST", "/", "1234").Code)
 }
 
 func TestBodyLimitDeclarations(t *testing.T) {
 	ok := httpregistry.Custom(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	require.PanicsWithValue(t, "httpregistry: negative body limit", func() {
-		httpregistry.New(compiler, httpregistry.Config{}).Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/", MaxBodyBytes: -1}, ok)
+	const msg = "httpregistry: request body limit must be positive or NoBodyLimit"
+	bad := httpregistry.RequestPolicy{MaxBodyBytes: -2}
+	require.PanicsWithValue(t, msg, func() {
+		httpregistry.New(compiler, httpregistry.Config{}).Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/", Request: bad}, ok)
 	})
-	require.PanicsWithValue(t, "httpregistry: negative body limit", func() {
-		httpregistry.New(compiler, httpregistry.Config{Unmatched: &httpregistry.Unmatched{Name: "x", Handle: func(http.ResponseWriter, *http.Request, []string) {}, MaxBodyBytes: -1}})
+	require.PanicsWithValue(t, msg, func() {
+		httpregistry.New(compiler, httpregistry.Config{Unmatched: &httpregistry.Unmatched{Name: "x", Handle: func(http.ResponseWriter, *http.Request, []string) {}, Request: bad}})
 	})
+	require.PanicsWithValue(t, msg, func() { httpregistry.New(compiler, httpregistry.Config{Request: bad}) })
 }

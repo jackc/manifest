@@ -32,9 +32,12 @@ type Spec[M any] struct {
 	Path     string     `json:"path"`
 	Metadata M          `json:"metadata"`
 	When     *Condition `json:"when,omitzero"`
-	// MaxBodyBytes caps the request body before any endpoint stage runs.
-	// Zero means no limit; a negative limit panics.
-	MaxBodyBytes int64 `json:"max_body_bytes"`
+	// Request and Response override the registry's Config.Request and
+	// Config.Response field by field. Registration fills their zero fields,
+	// so the compiler, the installed handler, and the inventory all see the
+	// values that apply.
+	Request  RequestPolicy  `json:"request"`
+	Response ResponsePolicy `json:"response"`
 }
 
 type Description struct {
@@ -52,6 +55,12 @@ type Entry[M any] struct {
 
 type Inventory[M any] struct {
 	SchemaVersion int `json:"schema_version"`
+	// DefaultRequest and DefaultResponse are the registry's resolved
+	// defaults. DefaultResponse also applies to responses no endpoint or
+	// unmatched handler declared, such as ServeMux's redirects.
+	DefaultRequest      RequestPolicy  `json:"default_request"`
+	DefaultResponse     ResponsePolicy `json:"default_response"`
+	ResponseBufferBytes int64          `json:"response_buffer_bytes"`
 	// RequestLog names Config.Log; empty when requests are not logged.
 	RequestLog string `json:"request_log,omitempty"`
 	// Recovered is "default" for the plain-text 500, "custom" for
@@ -81,6 +90,15 @@ type Config struct {
 	Recovered func(w http.ResponseWriter, r *http.Request)
 	// RequestID configures the ID assigned to every request.
 	RequestID RequestIDConfig
+	// Request and Response are the defaults for every endpoint and the
+	// unmatched handler. Zero fields take the library's defaults: a 1 MiB
+	// request body limit, buffered responses, and Cache-Control
+	// "private, no-cache" unless the handler sets its own.
+	Request  RequestPolicy
+	Response ResponsePolicy
+	// ResponseBufferBytes is the most a buffered response holds before it
+	// is sent early and the rest streamed. Zero means 1 MiB.
+	ResponseBufferBytes int64
 }
 
 // RequestIDConfig configures request IDs. The zero value generates a new ID
@@ -95,9 +113,10 @@ type RequestIDConfig struct {
 // UnmatchedEntry describes the named handler for requests that match no
 // enabled endpoint and the global stages that wrap it.
 type UnmatchedEntry struct {
-	Name         string   `json:"name"`
-	Stages       []string `json:"stages"`
-	MaxBodyBytes int64    `json:"max_body_bytes"`
+	Name     string         `json:"name"`
+	Stages   []string       `json:"stages"`
+	Request  RequestPolicy  `json:"request"`
+	Response ResponsePolicy `json:"response"`
 }
 
 // Unmatched answers requests that match no enabled endpoint. Allowed lists
@@ -110,8 +129,9 @@ type UnmatchedEntry struct {
 type Unmatched struct {
 	Name   string
 	Handle func(w http.ResponseWriter, r *http.Request, allowed []string)
-	// MaxBodyBytes caps the body Handle can read, as Spec.MaxBodyBytes does.
-	MaxBodyBytes int64
+	// Request and Response override the registry's defaults, as on Spec.
+	Request  RequestPolicy
+	Response ResponsePolicy
 }
 
 // Endpoint is constructed by Custom, CustomFactory, or Bind. Its executable and
@@ -175,12 +195,21 @@ func New[M any](compiler Compiler[M], cfg Config) *Registry[M] {
 	}
 	validateStages(cfg.Stages)
 	cfg.Stages = slices.Clone(cfg.Stages)
+	cfg.Request = resolveRequest(cfg.Request, RequestPolicy{MaxBodyBytes: defaultMaxBodyBytes})
+	cfg.Response = resolveResponse(cfg.Response, defaultResponse)
+	switch {
+	case cfg.ResponseBufferBytes == 0:
+		cfg.ResponseBufferBytes = defaultResponseBufferBytes
+	case cfg.ResponseBufferBytes < 0:
+		panic("httpregistry: negative response buffer size")
+	}
 	if u := cfg.Unmatched; u != nil {
 		if u.Name == "" || u.Handle == nil {
 			panic("httpregistry: unmatched handler name and function are required")
 		}
-		validateBodyLimit(u.MaxBodyBytes)
 		c := *u
+		c.Request = resolveRequest(c.Request, cfg.Request)
+		c.Response = resolveResponse(c.Response, cfg.Response)
 		cfg.Unmatched = &c
 	}
 	if l := cfg.Log; l != nil {
@@ -229,7 +258,8 @@ func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 		}
 		spec.When = &c
 	}
-	validateBodyLimit(spec.MaxBodyBytes)
+	spec.Request = resolveRequest(spec.Request, r.cfg.Request)
+	spec.Response = resolveResponse(spec.Response, r.cfg.Response)
 	stages, err := r.compiler(spec)
 	if err != nil {
 		panic(fmt.Sprintf("httpregistry: %s %s: %v", spec.Method, spec.Path, err))
@@ -247,7 +277,7 @@ func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 		}
 		// declared accepted the pattern alongside every other declaration,
 		// and mux holds a subset of them, so this cannot fail.
-		r.mux.Handle(pattern, recordMatch(spec.Path, limitBody(spec.MaxBodyBytes, wrap(handler, stages))))
+		r.mux.Handle(pattern, enter(spec.Path, spec.Response, limitBody(spec.Request.MaxBodyBytes, wrap(handler, stages))))
 		r.patterns[pattern] = true
 	}
 	r.entries = append(r.entries, Entry[M]{
@@ -265,9 +295,9 @@ func (r *Registry[M]) Handler() http.Handler {
 			// A method-less "/" is less specific than every endpoint pattern,
 			// so it receives exactly the requests that would otherwise get
 			// ServeMux's 404 or 405.
-			r.mux.Handle("/", limitBody(u.MaxBodyBytes, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			r.mux.Handle("/", enter("", u.Response, limitBody(u.Request.MaxBodyBytes, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				u.Handle(w, req, r.allowedMethods(req))
-			})))
+			}))))
 		}
 		r.handler = r.serveRequests(wrap(r.mux, r.cfg.Stages))
 	}
@@ -289,13 +319,15 @@ func MatchedPath(r *http.Request) string {
 	return ""
 }
 
-// recordMatch runs before the endpoint's stages, so a request they refuse
-// still names its route.
-func recordMatch(path string, next http.Handler) http.Handler {
+// enter records the endpoint's route and response policy before its stages
+// run, so a request they refuse still names its route and gets its policy.
+// The unmatched handler enters with an empty route.
+func enter(path string, policy ResponsePolicy, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if st := stateOf(r.Context()); st != nil {
 			st.mu.Lock()
 			st.matched = path
+			st.policy = policy
 			st.mu.Unlock()
 		}
 		next.ServeHTTP(w, r)
@@ -345,7 +377,15 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		}
 		return strings.Compare(a.Method, b.Method)
 	})
-	inventory := Inventory[M]{SchemaVersion: 4, Recovered: "default", RequestID: r.cfg.RequestID, Endpoints: entries}
+	inventory := Inventory[M]{
+		SchemaVersion:       5,
+		DefaultRequest:      r.cfg.Request,
+		DefaultResponse:     r.cfg.Response,
+		ResponseBufferBytes: r.cfg.ResponseBufferBytes,
+		Recovered:           "default",
+		RequestID:           r.cfg.RequestID,
+		Endpoints:           entries,
+	}
 	if r.cfg.Log != nil {
 		inventory.RequestLog = r.cfg.Log.Name
 	}
@@ -353,7 +393,7 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		inventory.Recovered = "custom"
 	}
 	if u := r.cfg.Unmatched; u != nil {
-		inventory.Unmatched = &UnmatchedEntry{Name: u.Name, Stages: stageNames(r.cfg.Stages), MaxBodyBytes: u.MaxBodyBytes}
+		inventory.Unmatched = &UnmatchedEntry{Name: u.Name, Stages: stageNames(r.cfg.Stages), Request: u.Request, Response: u.Response}
 	}
 	return inventory
 }
@@ -381,7 +421,7 @@ func handlePattern(mux *http.ServeMux, pattern string, h http.Handler) (err erro
 // limitBody caps what the handler and its stages can read. Reading past the
 // limit fails with *http.MaxBytesError; a handler that never reads is unaffected.
 func limitBody(limit int64, next http.Handler) http.Handler {
-	if limit == 0 {
+	if limit == NoBodyLimit {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -390,12 +430,6 @@ func limitBody(limit int64, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func validateBodyLimit(limit int64) {
-	if limit < 0 {
-		panic("httpregistry: negative body limit")
-	}
 }
 
 func wrap(h http.Handler, stages []Stage) http.Handler {

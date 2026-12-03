@@ -58,9 +58,6 @@ type Bearer struct {
 	LimitPost func(ctx context.Context) (retryAfter time.Duration)
 	// NoStore sets Cache-Control: no-store on authenticated responses.
 	NoStore bool
-	// MaxBodyBytes, when positive, caps the request body of authenticated
-	// requests with http.MaxBytesReader. Zero means no cap.
-	MaxBodyBytes int64
 }
 
 // RequireBearer returns middleware that admits only requests from the
@@ -78,9 +75,6 @@ func RequireBearer(b Bearer) func(http.Handler) http.Handler {
 	}
 	if b.LimitPost == nil {
 		panic("mcphttp: LimitPost is required")
-	}
-	if b.MaxBodyBytes < 0 {
-		panic("mcphttp: negative body limit")
 	}
 	challenge := fmt.Sprintf(`Bearer resource_metadata=%q`, b.ResourceMetadataURL)
 	if b.Scope != "" {
@@ -128,9 +122,6 @@ func RequireBearer(b Bearer) func(http.Handler) http.Handler {
 			}
 			if b.NoStore {
 				w.Header().Set("Cache-Control", "no-store")
-			}
-			if b.MaxBodyBytes > 0 {
-				r.Body = http.MaxBytesReader(w, r.Body, b.MaxBodyBytes)
 			}
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})

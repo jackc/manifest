@@ -44,10 +44,10 @@ func registryFor(ep httpregistry.Endpoint, path string) *httpregistry.Registry[m
 	return limitedRegistryFor(ep, path, 0)
 }
 
-// limitedRegistryFor registers ep with a body limit; zero means none.
+// limitedRegistryFor registers ep with a body limit; zero takes the default.
 func limitedRegistryFor(ep httpregistry.Endpoint, path string, maxBodyBytes int64) *httpregistry.Registry[metadata] {
 	r := httpregistry.New(compiler, httpregistry.Config{})
-	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: path, Metadata: metadata{Public: true}, MaxBodyBytes: maxBodyBytes}, ep)
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: path, Metadata: metadata{Public: true}, Request: httpregistry.RequestPolicy{MaxBodyBytes: maxBodyBytes}}, ep)
 	return r
 }
 func TestBindingMapsTypedParameters(t *testing.T) {
