@@ -4,7 +4,6 @@
 package httpregistry
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -52,9 +51,45 @@ type Entry[M any] struct {
 }
 
 type Inventory[M any] struct {
-	SchemaVersion int             `json:"schema_version"`
-	Unmatched     *UnmatchedEntry `json:"unmatched,omitzero"` // nil: ServeMux's plain 404 and 405
-	Endpoints     []Entry[M]      `json:"endpoints"`
+	SchemaVersion int `json:"schema_version"`
+	// RequestLog names Config.Log; empty when requests are not logged.
+	RequestLog string `json:"request_log,omitempty"`
+	// Recovered is "default" for the plain-text 500, "custom" for
+	// Config.Recovered.
+	Recovered string          `json:"recovered"`
+	RequestID RequestIDConfig `json:"request_id"`
+	Unmatched *UnmatchedEntry `json:"unmatched,omitzero"` // nil: ServeMux's plain 404 and 405
+	Endpoints []Entry[M]      `json:"endpoints"`
+}
+
+// Config holds everything about a registry that is not an endpoint. The zero
+// value is valid.
+type Config struct {
+	// Stages wrap every request, matched or not, the first outermost. They
+	// run inside the registry's own request handling, so they see the
+	// request ID and their panics are recovered.
+	Stages []Stage
+	// Unmatched, when set, handles requests that no enabled endpoint
+	// matches. Nil keeps ServeMux's plain 404 and 405.
+	Unmatched *Unmatched
+	// Log receives one record per finished request. Nil logs nothing; a
+	// recovered panic is then logged to slog.Default.
+	Log *RequestLog
+	// Recovered writes the response to a panic that happens before the
+	// response starts. Nil writes a plain-text 500. If it writes nothing,
+	// the status is 500.
+	Recovered func(w http.ResponseWriter, r *http.Request)
+	// RequestID configures the ID assigned to every request.
+	RequestID RequestIDConfig
+}
+
+// RequestIDConfig configures request IDs. The zero value generates a new ID
+// for every request.
+type RequestIDConfig struct {
+	// TrustIncoming keeps a request's RequestIDHeader when it sends exactly
+	// one, of 1 to 64 characters from [A-Za-z0-9._:-]. Enable it only behind
+	// a proxy that sets or strips the header.
+	TrustIncoming bool `json:"trust_incoming"`
 }
 
 // UnmatchedEntry describes the named handler for requests that match no
@@ -122,27 +157,42 @@ func CustomFactory(factory func() (http.Handler, error)) Endpoint {
 
 type Registry[M any] struct {
 	compiler Compiler[M]
-	global   []Stage
+	cfg      Config
 	// mux serves enabled endpoints. declared holds every pattern, disabled
 	// ones too, so a conflict panics whichever conditions are enabled.
-	mux       *http.ServeMux
-	declared  *http.ServeMux
-	patterns  map[string]bool // patterns installed on mux
-	entries   []Entry[M]
-	unmatched Unmatched
-	handler   http.Handler
+	mux      *http.ServeMux
+	declared *http.ServeMux
+	patterns map[string]bool // patterns installed on mux
+	entries  []Entry[M]
+	handler  http.Handler
 }
 
 // New requires an explicit metadata compiler, even when metadata is descriptive
-// only (in that case return no stages). Global stages also wrap 404/405 replies.
-func New[M any](compiler Compiler[M], global ...Stage) *Registry[M] {
+// only (in that case return no stages). Invalid configuration panics.
+func New[M any](compiler Compiler[M], cfg Config) *Registry[M] {
 	if compiler == nil {
 		panic("httpregistry: metadata compiler is required")
 	}
-	validateStages(global)
+	validateStages(cfg.Stages)
+	cfg.Stages = slices.Clone(cfg.Stages)
+	if u := cfg.Unmatched; u != nil {
+		if u.Name == "" || u.Handle == nil {
+			panic("httpregistry: unmatched handler name and function are required")
+		}
+		validateBodyLimit(u.MaxBodyBytes)
+		c := *u
+		cfg.Unmatched = &c
+	}
+	if l := cfg.Log; l != nil {
+		if l.Name == "" || l.Write == nil {
+			panic("httpregistry: request log name and function are required")
+		}
+		c := *l
+		cfg.Log = &c
+	}
 	return &Registry[M]{
 		compiler: compiler,
-		global:   slices.Clone(global),
+		cfg:      cfg,
 		mux:      http.NewServeMux(),
 		declared: http.NewServeMux(),
 		patterns: map[string]bool{},
@@ -186,7 +236,7 @@ func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 	}
 	validateStages(stages)
 	enabled := spec.When == nil || spec.When.Enabled
-	names := append(stageNames(r.global), stageNames(stages)...)
+	names := append(stageNames(r.cfg.Stages), stageNames(stages)...)
 	if enabled {
 		handler, err := ep.factory()
 		if err != nil {
@@ -208,53 +258,33 @@ func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 	})
 }
 
-// SetUnmatched replaces ServeMux's plain 404 and 405 replies with an
-// application handler, inside the global stages. It may be set once,
-// before Handler is called.
-func (r *Registry[M]) SetUnmatched(u Unmatched) {
-	if r.handler != nil {
-		panic("httpregistry: registration is frozen")
-	}
-	if u.Name == "" || u.Handle == nil {
-		panic("httpregistry: unmatched handler name and function are required")
-	}
-	if r.unmatched.Handle != nil {
-		panic("httpregistry: unmatched handler is already set")
-	}
-	validateBodyLimit(u.MaxBodyBytes)
-	r.unmatched = u
-}
-
 // Handler freezes registration. Repeated calls return the same handler.
 func (r *Registry[M]) Handler() http.Handler {
 	if r.handler == nil {
-		if handle := r.unmatched.Handle; handle != nil {
+		if u := r.cfg.Unmatched; u != nil {
 			// A method-less "/" is less specific than every endpoint pattern,
 			// so it receives exactly the requests that would otherwise get
 			// ServeMux's 404 or 405.
-			r.mux.Handle("/", limitBody(r.unmatched.MaxBodyBytes, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				handle(w, req, r.allowedMethods(req))
+			r.mux.Handle("/", limitBody(u.MaxBodyBytes, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				u.Handle(w, req, r.allowedMethods(req))
 			})))
 		}
-		h := wrap(r.mux, r.global)
-		r.handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			h.ServeHTTP(w, req.WithContext(context.WithValue(req.Context(), matchKey{}, new(string))))
-		})
+		r.handler = r.serveRequests(wrap(r.mux, r.cfg.Stages))
 	}
 	return r.handler
 }
 
-type matchKey struct{}
-
 // MatchedPath returns the declared path of the endpoint serving r, such as
-// "/items/{id}", to log requests by route instead of by URL. A global stage
-// reads it after the next handler returns; routing happens inside the global
-// stages. It is empty for unmatched requests and before routing. Unlike
-// r.Pattern, it reaches stages whose request was replaced by an inner stage's
-// WithContext.
+// "/items/{id}". A global stage reads it after the next handler returns;
+// routing happens inside the global stages. It is empty for unmatched requests
+// and before routing. Unlike r.Pattern, it reaches stages whose request was
+// replaced by an inner stage's WithContext. RequestRecord.Route holds the same
+// value.
 func MatchedPath(r *http.Request) string {
-	if path, ok := r.Context().Value(matchKey{}).(*string); ok {
-		return *path
+	if st := stateOf(r.Context()); st != nil {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return st.matched
 	}
 	return ""
 }
@@ -263,8 +293,10 @@ func MatchedPath(r *http.Request) string {
 // still names its route.
 func recordMatch(path string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if matched, ok := r.Context().Value(matchKey{}).(*string); ok {
-			*matched = path
+		if st := stateOf(r.Context()); st != nil {
+			st.mu.Lock()
+			st.matched = path
+			st.mu.Unlock()
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -313,9 +345,15 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		}
 		return strings.Compare(a.Method, b.Method)
 	})
-	inventory := Inventory[M]{SchemaVersion: 3, Endpoints: entries}
-	if r.unmatched.Handle != nil {
-		inventory.Unmatched = &UnmatchedEntry{Name: r.unmatched.Name, Stages: stageNames(r.global), MaxBodyBytes: r.unmatched.MaxBodyBytes}
+	inventory := Inventory[M]{SchemaVersion: 4, Recovered: "default", RequestID: r.cfg.RequestID, Endpoints: entries}
+	if r.cfg.Log != nil {
+		inventory.RequestLog = r.cfg.Log.Name
+	}
+	if r.cfg.Recovered != nil {
+		inventory.Recovered = "custom"
+	}
+	if u := r.cfg.Unmatched; u != nil {
+		inventory.Unmatched = &UnmatchedEntry{Name: u.Name, Stages: stageNames(r.cfg.Stages), MaxBodyBytes: u.MaxBodyBytes}
 	}
 	return inventory
 }
