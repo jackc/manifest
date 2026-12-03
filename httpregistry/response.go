@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 )
 
 // responseWriter is the one writer every stage and handler receives. A
@@ -74,16 +75,37 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 	}
 	if w.sent {
 		n, err := w.ResponseWriter.Write(p)
-		w.bytes += int64(n)
+		w.count(int64(n))
+		return n, err
+	}
+	// Report what net/http would, rather than failing when the buffer is
+	// sent after the handler has returned.
+	if !bodyAllowed(w.status) {
+		return 0, http.ErrBodyNotAllowed
+	}
+	if cl, err := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64); err == nil && int64(w.buf.Len()+len(p)) > cl {
+		return 0, http.ErrContentLength
+	}
+	if int64(w.buf.Len()+len(p)) > w.limit {
+		// Send what is buffered and write p through, rather than copying
+		// a large write into the buffer first.
+		if err := w.send(false); err != nil {
+			return 0, err
+		}
+		n, err := w.ResponseWriter.Write(p)
+		w.count(int64(n))
 		return n, err
 	}
 	w.buf.Write(p)
-	if int64(w.buf.Len()) > w.limit {
-		if err := w.send(false); err != nil {
-			return len(p), err
-		}
-	}
 	return len(p), nil
+}
+
+// count adds n to the body bytes sent. A HEAD response's body is never
+// transmitted, so it counts none.
+func (w *responseWriter) count(n int64) {
+	if w.req.Method != http.MethodHead {
+		w.bytes += n
+	}
 }
 
 // ReadFrom keeps sendfile for streaming responses: io.Copy uses the wrapped
@@ -94,7 +116,7 @@ func (w *responseWriter) ReadFrom(r io.Reader) (int64, error) {
 	}
 	if w.sent || w.hijacked {
 		n, err := io.Copy(w.ResponseWriter, r)
-		w.bytes += n
+		w.count(n)
 		return n, err
 	}
 	return io.Copy(writerOnly{w}, r)
@@ -159,22 +181,24 @@ func (w *responseWriter) send(final bool) error {
 			if policy.ETag == ETagContent && !headEmpty && h.Get("ETag") == "" {
 				h.Set("ETag", contentETag(w.buf.Bytes()))
 			}
-			etag := h.Get("ETag")
-			if gzipped && etag != "" {
-				// A strong ETag names exact bytes, so the gzipped body
-				// gets its own.
+			if etag := h.Get("ETag"); gzipped && etag != "" {
 				h.Set("ETag", gzipETag(etag))
 			}
-			if inm := w.req.Header.Values("If-None-Match"); len(inm) > 0 && noneMatchFails(inm, etag, mayCompress) {
+			// The condition is checked against the representation chosen
+			// for this request, so a 304 confirms what the client holds.
+			if inm := w.req.Header.Values("If-None-Match"); len(inm) > 0 && noneMatchFails(inm, h.Get("ETag")) {
 				w.status = http.StatusNotModified
 				w.buf = bytes.Buffer{}
 				notModifiedHeaders(h)
 				gzipped = false
 			}
 		}
+		// HTTP/1.1 carries trailers only in a chunked response, so a
+		// response that declares them gets no Content-Length.
+		trailers := hasTrailers(h)
 		if gzipped {
-			w.gzip(h, policy.Compress.Level)
-		} else if h.Get("Content-Length") == "" && bodyAllowed(w.status) && !headEmpty {
+			w.gzip(h, policy.Compress.Level, trailers)
+		} else if h.Get("Content-Length") == "" && bodyAllowed(w.status) && !headEmpty && !trailers {
 			h.Set("Content-Length", strconv.Itoa(w.buf.Len()))
 		}
 	} else {
@@ -186,9 +210,23 @@ func (w *responseWriter) send(final bool) error {
 		return nil
 	}
 	n, err := w.ResponseWriter.Write(w.buf.Bytes())
-	w.bytes += int64(n)
+	w.count(int64(n))
 	w.buf = bytes.Buffer{}
 	return err
+}
+
+// hasTrailers reports whether the handler declared trailers, in the Trailer
+// header or with http.TrailerPrefix.
+func hasTrailers(h http.Header) bool {
+	if len(h["Trailer"]) > 0 {
+		return true
+	}
+	for k := range h {
+		if strings.HasPrefix(k, http.TrailerPrefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *responseWriter) uncompressedBytes() int64 {

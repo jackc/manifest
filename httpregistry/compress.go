@@ -102,7 +102,7 @@ func gzipWriter(level int) *gzip.Writer {
 
 // gzip replaces the buffered body with its gzipped form and sets the
 // headers that describe it.
-func (w *responseWriter) gzip(h http.Header, level int) {
+func (w *responseWriter) gzip(h http.Header, level int, trailers bool) {
 	var out bytes.Buffer
 	gz := gzipWriter(level)
 	gz.Reset(&out)
@@ -110,11 +110,17 @@ func (w *responseWriter) gzip(h http.Header, level int) {
 	_ = gz.Close()
 	gzipWriters[level-1].Put(gz)
 
-	w.uncompressed = int64(w.buf.Len())
+	if w.req.Method != http.MethodHead {
+		w.uncompressed = int64(w.buf.Len())
+	}
 	w.encoding = "gzip"
 	w.buf = out
 	h.Set("Content-Encoding", "gzip")
-	h.Set("Content-Length", strconv.Itoa(out.Len()))
+	if trailers {
+		h.Del("Content-Length") // the handler's described the uncompressed body
+	} else {
+		h.Set("Content-Length", strconv.Itoa(out.Len()))
+	}
 	h.Del("Accept-Ranges") // ranges of the uncompressed body no longer apply
 }
 
