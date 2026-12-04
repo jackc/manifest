@@ -2,6 +2,7 @@ package httpregistry
 
 import (
 	"compress/gzip"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"net/http"
@@ -39,28 +40,31 @@ type requestPolicyJSON struct {
 
 type requestPolicyFields RequestPolicy
 
-// MarshalJSON writes Timeout as time.Duration's string, such as "30s", or
+// MarshalJSONTo writes Timeout as time.Duration's string, such as "30s", or
 // "none" for NoTimeout.
-func (p RequestPolicy) MarshalJSON() ([]byte, error) {
+func (p RequestPolicy) MarshalJSONTo(enc *jsontext.Encoder) error {
 	timeout := "none"
 	if p.Timeout != NoTimeout {
 		timeout = p.Timeout.String()
 	}
-	return json.Marshal(requestPolicyJSON{requestPolicyFields(p), timeout})
+	return json.MarshalEncode(enc, requestPolicyJSON{requestPolicyFields(p), timeout})
 }
 
-// UnmarshalJSON reads what MarshalJSON writes. A missing or empty timeout is
-// zero, which takes the default; a negative one is an error.
-func (p *RequestPolicy) UnmarshalJSON(data []byte) error {
-	var v requestPolicyJSON
-	if err := json.Unmarshal(data, &v); err != nil {
+// UnmarshalJSONFrom reads what MarshalJSONTo writes, with the decoder's
+// options. Like a plain struct, it changes only the fields present: a
+// missing or empty timeout leaves Timeout as it was. A negative one is an
+// error.
+func (p *RequestPolicy) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	// The embedded fields start as p's, including Timeout, which the
+	// outer string field shadows.
+	v := requestPolicyJSON{requestPolicyFields: requestPolicyFields(*p)}
+	if err := json.UnmarshalDecode(dec, &v); err != nil {
 		return err
 	}
-	*p = RequestPolicy(v.requestPolicyFields)
 	switch v.Timeout {
 	case "":
 	case "none":
-		p.Timeout = NoTimeout
+		v.requestPolicyFields.Timeout = NoTimeout
 	default:
 		d, err := time.ParseDuration(v.Timeout)
 		if err != nil {
@@ -69,9 +73,21 @@ func (p *RequestPolicy) UnmarshalJSON(data []byte) error {
 		if d < 0 {
 			return fmt.Errorf("httpregistry: request timeout %q is negative", v.Timeout)
 		}
-		p.Timeout = d
+		v.requestPolicyFields.Timeout = d
 	}
+	*p = RequestPolicy(v.requestPolicyFields)
 	return nil
+}
+
+// MarshalJSON is MarshalJSONTo for callers of json.Marshaler.
+func (p RequestPolicy) MarshalJSON() ([]byte, error) {
+	return json.Marshal(p)
+}
+
+// UnmarshalJSON is UnmarshalJSONFrom for callers of json.Unmarshaler, which
+// cannot pass their options on.
+func (p *RequestPolicy) UnmarshalJSON(data []byte) error {
+	return json.Unmarshal(data, p)
 }
 
 // BufferMode decides when a response is sent.

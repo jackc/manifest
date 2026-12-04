@@ -392,7 +392,11 @@ func TestTimeoutDoesNotCancelTheConnectionsNextRequest(t *testing.T) {
 			return
 		}
 		<-r.Context().Done()
-		time.Sleep(50 * time.Millisecond)
+		// Still running at 300ms, where a read deadline the registry once
+		// set (deadline + 100ms) fired during net/http's background read and
+		// canceled the connection's context; back before the write deadline
+		// (deadline + 200ms).
+		time.Sleep(150 * time.Millisecond)
 	})
 	// Wrappers outside the registry.
 	maxBytes := func(h http.Handler) http.Handler { return http.MaxBytesHandler(h, 1<<20) }
@@ -490,6 +494,22 @@ func TestRequestPolicyJSONRoundTrip(t *testing.T) {
 	require.Equal(t, httpregistry.RequestPolicy{MaxBodyBytes: 4}, got, "a missing timeout takes the default")
 	require.ErrorContains(t, json.Unmarshal([]byte(`{"timeout":"soon"}`), &got), "httpregistry: request timeout")
 	require.ErrorContains(t, json.Unmarshal([]byte(`{"timeout":"-1s"}`), &got), "negative")
+
+	// Decoding changes only the fields present, as for a plain struct.
+	got = httpregistry.RequestPolicy{MaxBodyBytes: 4096, Timeout: time.Second}
+	require.NoError(t, json.Unmarshal([]byte(`{"cross_origin":"allow"}`), &got))
+	require.Equal(t, httpregistry.RequestPolicy{MaxBodyBytes: 4096, CrossOrigin: httpregistry.CrossOriginAllow, Timeout: time.Second}, got)
+	got = httpregistry.RequestPolicy{MaxBodyBytes: 4096}
+	require.NoError(t, jsonv1.Unmarshal([]byte(`{"timeout":"none"}`), &got))
+	require.Equal(t, httpregistry.RequestPolicy{MaxBodyBytes: 4096, Timeout: httpregistry.NoTimeout}, got)
+
+	// The caller's options apply to the policy's fields.
+	require.Error(t, json.Unmarshal([]byte(`{"max_body_byte":4}`), &got, json.RejectUnknownMembers(true)))
+	require.NoError(t, json.Unmarshal([]byte(`{"MAX_BODY_BYTES":4}`), &got, json.MatchCaseInsensitiveNames(true)))
+	require.Equal(t, int64(4), got.MaxBodyBytes)
+	dec := jsonv1.NewDecoder(strings.NewReader(`{"max_body_byte":4}`))
+	dec.DisallowUnknownFields()
+	require.Error(t, dec.Decode(&got))
 
 	// A whole inventory decodes with its timeouts.
 	r := httpregistry.New(compiler, httpregistry.Config{})
