@@ -67,8 +67,6 @@ func writeSlog(ctx context.Context, logger *slog.Logger, rec RequestRecord) {
 	if rec.TimedOut {
 		attrs = append(attrs, slog.Bool("http.request.timed_out", true))
 	} else if r.Context().Err() != nil {
-		// A timeout also ends the request's context once the connection's
-		// read deadline passes, so it is not reported as a cancellation.
 		attrs = append(attrs, slog.Bool("http.request.canceled", true))
 	}
 	if panicked {

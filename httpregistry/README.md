@@ -287,29 +287,19 @@ registry:
 - gives the request's context that deadline, so database queries and
   outgoing calls made with it are canceled, and a handler that checks
   `ctx.Err()` sees `context.DeadlineExceeded`;
-- while part of the request body is unread, sets the connection's read
-  deadline a moment later (half the timeout, at most a second), so a client
-  that trickles the body is cut off: a body read then fails with a timeout
-  `net.Error`, which a binding reports as an `InputError`, and `net/http`
-  does not reuse the connection. The gap lets the context's deadline arrive
-  first, since `net/http` cancels the request's context when a read fails.
-  Once the body is finished (read to its end, failed, or closed), `net/http`
-  reads the connection in the background to notice the client leaving, and
-  a read deadline firing there would cancel the context of every later
-  request on the connection. So none is set for a request whose
-  `Content-Length` is zero (wrappers such as `http.MaxBytesHandler` hide an
-  empty body but not its length), and the deadline is cleared as soon as
-  the registry sees the body finished. A handler outside the registry that
-  reads the body hides that too: if the deadline then passes before the
-  handler returns, an HTTP/1.x response that has not been sent closes the
-  connection (`Connection: close`). Such a connection could not be reused
-  safely, and one whose body read was cut off would not be reused anyway.
-  A response already sent cannot close it, so do not read the body outside
-  the registry for a streaming endpoint with a timeout;
 - sets the connection's write deadline a further `Timeout` after the
   deadline, so a buffered response written when the handler returns, and a
-  handler that answers at its deadline, still reach the client, while a
-  client that stops reading is cut off too.
+  handler that answers at its deadline, still reach the client, even under a
+  server `WriteTimeout` no longer than the timeout, while a client that stops
+  reading is cut off.
+
+The timeout bounds the handler's work, not the client: the registry sets no
+read deadline. A client that trickles the request body is bounded by
+`http.Server`'s `ReadTimeout` (or by the proxy in front), which `net/http`
+coordinates with its own connection handling; a body read it cuts off fails
+with a timeout `net.Error`, which a binding reports as an `InputError`. An
+endpoint that accepts a long upload declares `NoTimeout` and enforces its own
+limit.
 
 The registry does not run the handler on another goroutine or answer while it
 runs, as `http.TimeoutHandler` does: the handler owns the response until it
@@ -322,30 +312,23 @@ answer a timeout differently checks for `context.DeadlineExceeded` itself.
 Either way the record's `TimedOut` is set.
 
 Nothing is set before routing, so global stages run under the server's
-deadlines, if any, and an endpoint with a longer timeout than the default is
+timeouts, if any, and an endpoint with a longer timeout than the default is
 never cut short. A request no endpoint enters, such as one `ServeMux`
-redirects, gets the connection deadlines of `Config.Request.Timeout`, counted
-from arrival, once the global stages return, bounding the response's write
-and the discarding of an unread body; its context has no deadline.
+redirects, gets no deadlines from the registry.
 
-`NoTimeout` clears the connection's deadlines and sets no context deadline.
-Declare it for event streams, long uploads and downloads, and handlers that
-hijack the connection for long-lived use, such as WebSockets. `net/http`
-clears the connection's deadlines when it is hijacked, so a handler that
-needs bounded I/O afterwards sets its own on the returned `net.Conn`; the
+`NoTimeout` sets no context deadline and clears the connection's read and
+write deadlines, lifting the server's `ReadTimeout` and `WriteTimeout` for the
+request. Declare it for event streams, long uploads and downloads, and
+handlers that hijack the connection for long-lived use, such as WebSockets.
+`net/http` clears the connection's deadlines when it is hijacked, so a handler
+that needs bounded I/O afterwards sets its own on the returned `net.Conn`; the
 request context's deadline still applies, which is why such an endpoint
 declares `NoTimeout`.
 
-The registry sets the connection's read and write deadlines for every
-request, replacing `http.Server`'s `ReadTimeout` and `WriteTimeout`, so one
-server serves short requests and long streams alike. `ReadHeaderTimeout` and
-`IdleTimeout` still apply, and behind a proxy that streams request bodies,
-such as Caddy, the endpoint's `Timeout` is what bounds a slow client. A
-writer that cannot set deadlines, such as `httptest.ResponseRecorder`,
+A writer that cannot set deadlines, such as `httptest.ResponseRecorder`,
 returns `http.ErrNotSupported`, and only the context's deadline applies.
-`net/http` clears the write deadline when the response is finished and sets
-its own read deadline before reading the next request, so neither reaches the
-next request on the connection.
+`net/http` clears the write deadline when the response is finished, so it
+does not reach the next request on the connection.
 
 ### Cross-origin protection
 

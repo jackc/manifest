@@ -72,21 +72,14 @@ type requestKey struct{}
 type requestState struct {
 	start    time.Time
 	conn     *http.ResponseController // the server's writer, for deadlines
-	body     *trackedBody             // nil when the request has none
 	id       string
 	clientIP netip.Addr
 	matched  string
 	policy   ResponsePolicy // the entered endpoint's, or the registry default
-	entered  bool
-	deadline time.Time // the entered endpoint's; zero for none
-	// readDeadline is the connection read deadline set while part of the
-	// body was unread, and readCleared whether it was cleared once the
-	// body was finished.
-	readDeadline time.Time
-	readCleared  bool
-	mu           sync.Mutex
-	attrs        []slog.Attr
-	err          error
+	deadline time.Time      // the entered endpoint's; zero for none
+	mu       sync.Mutex
+	attrs    []slog.Attr
+	err      error
 }
 
 func stateOf(ctx context.Context) *requestState {
@@ -161,37 +154,11 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 		headers := w.Header().Clone()
 		st := &requestState{start: start, conn: http.NewResponseController(w), id: id, clientIP: cfg.ClientIP.clientIP(req), policy: cfg.Response}
 		ctx := context.WithValue(req.Context(), requestKey{}, st)
-		inner := req.WithContext(ctx)
-		// ContentLength, unlike Body, is not hidden by a wrapper such as
-		// http.MaxBytesHandler's: zero means there is no body to read.
-		if req.ContentLength != 0 && req.Body != nil && req.Body != http.NoBody {
-			st.body = &trackedBody{ReadCloser: req.Body, st: st}
-			inner.Body = st.body
-		}
 		rw := &responseWriter{ResponseWriter: w, req: req, st: st, limit: cfg.ResponseBufferBytes}
 
 		defer func() {
 			p := recover()
 			timedOut := st.timedOut()
-			st.mu.Lock()
-			entered := st.entered
-			st.mu.Unlock()
-			if !entered && !rw.hijacked {
-				// No endpoint set deadlines, as for ServeMux's redirects:
-				// the default bounds writing the response and discarding
-				// an unread body. It is set only now, since before routing
-				// it could cut short an endpoint with a longer timeout.
-				st.connDeadlines(cfg.Request.Timeout)
-			}
-			// See readDeadlineMayHaveFired: the connection must not serve
-			// another request. Set before an error response is written,
-			// since a streaming one is sent at once.
-			mustClose := st.readDeadlineMayHaveFired()
-			closeConn := func() {
-				if mustClose && req.ProtoMajor == 1 && !rw.sent && !rw.hijacked {
-					w.Header().Set("Connection", "close")
-				}
-			}
 			var stack []byte
 			abort := false
 			if p == nil && timedOut && rw.status == 0 && !rw.hijacked {
@@ -199,7 +166,6 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 				// A response it did write stands, since the work may have
 				// finished.
 				resetHeaders(w.Header(), headers)
-				closeConn()
 				timedOutResponse(rw, req.WithContext(ctx))
 				if rw.status == 0 {
 					rw.WriteHeader(http.StatusServiceUnavailable)
@@ -215,7 +181,6 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 					// is replaced by a complete error response.
 					rw.discard()
 					resetHeaders(w.Header(), headers)
-					closeConn()
 					recovered(rw, req.WithContext(ctx))
 					if rw.status == 0 {
 						rw.WriteHeader(http.StatusInternalServerError)
@@ -225,7 +190,6 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 				}
 			}
 			if !abort {
-				closeConn()
 				rw.finish()
 			}
 			status := 0
@@ -269,7 +233,7 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 			}
 		}()
 
-		next.ServeHTTP(rw, inner)
+		next.ServeHTTP(rw, req.WithContext(ctx))
 	})
 }
 

@@ -196,17 +196,18 @@ func TestUnmatchedHandlerHasItsTimeout(t *testing.T) {
 // The tests below need a real connection, since a recorder cannot set
 // deadlines.
 
-func TestTimeoutReachesClientAfterReadDeadline(t *testing.T) {
+func TestTimeoutResponseOutlastsServerWriteTimeout(t *testing.T) {
 	cfg, out := slogConfig(slog.LevelInfo)
 	done := make(chan struct{})
-	srv := httptest.NewServer(signalDone(timeoutRegistry(cfg, httpregistry.RequestPolicy{Timeout: 200 * time.Millisecond}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(signalDone(timeoutRegistry(cfg, httpregistry.RequestPolicy{Timeout: 200 * time.Millisecond}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
-		require.ErrorIs(t, r.Context().Err(), context.DeadlineExceeded, "the context's deadline wins the race with the read deadline")
-		// Past the read deadline (deadline + 100ms), which cancels the
-		// connection's context, but before the write deadline (deadline +
-		// 200ms).
-		time.Sleep(150 * time.Millisecond)
+		require.ErrorIs(t, r.Context().Err(), context.DeadlineExceeded)
+		// Past the server's WriteTimeout, before the registry's write
+		// deadline (deadline + 200ms).
+		time.Sleep(100 * time.Millisecond)
 	}), done))
+	srv.Config.WriteTimeout = 200 * time.Millisecond
+	srv.Start()
 	defer srv.Close()
 
 	resp, err := http.Get(srv.URL)
@@ -219,40 +220,54 @@ func TestTimeoutReachesClientAfterReadDeadline(t *testing.T) {
 	<-done
 	rec := out.one(t)
 	require.Equal(t, true, rec["http.request.timed_out"])
-	require.NotContains(t, rec, "http.request.canceled", "the timeout's read deadline is not a cancellation")
+	require.NotContains(t, rec, "http.request.canceled")
 }
 
-func TestTimeoutCutsOffSlowRequestBody(t *testing.T) {
-	var cfg httpregistry.Config
-	rec := capture(&cfg)
-	done := make(chan struct{})
-	var readErr error
-	var readFor time.Duration
-	srv := httptest.NewServer(signalDone(timeoutRegistry(cfg, httpregistry.RequestPolicy{Timeout: 100 * time.Millisecond}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		_, readErr = io.ReadAll(r.Body)
-		readFor = time.Since(start)
-		http.Error(w, "slow body", http.StatusRequestTimeout)
-	}), done))
-	defer srv.Close()
+func TestTimeoutDoesNotBoundReadingTheBody(t *testing.T) {
+	// A slow body is the server's ReadTimeout's to bound; NoTimeout lifts it.
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		readErr bool
+	}{
+		{name: "timeout", timeout: time.Second, readErr: true},
+		{name: "NoTimeout", timeout: httpregistry.NoTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewUnstartedServer(timeoutRegistry(httpregistry.Config{}, httpregistry.RequestPolicy{Timeout: tc.timeout}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+				b, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, "slow body", http.StatusRequestTimeout)
+					return
+				}
+				_, _ = w.Write(b)
+			}))
+			srv.Config.ReadTimeout = 100 * time.Millisecond
+			srv.Start()
+			defer srv.Close()
 
-	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
-	require.NoError(t, err)
-	defer conn.Close()
-	// Send part of a declared body, then stall.
-	_, err = io.WriteString(conn, "POST /upload HTTP/1.1\r\nHost: test\r\nContent-Length: 100\r\n\r\npartial")
-	require.NoError(t, err)
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	require.NoError(t, err)
-	_ = resp.Body.Close()
-	require.Equal(t, http.StatusRequestTimeout, resp.StatusCode, "the response is written after the read deadline")
-	<-done
-	var netErr net.Error
-	require.ErrorAs(t, readErr, &netErr)
-	require.True(t, netErr.Timeout())
-	require.Less(t, readFor, time.Second)
-	require.True(t, rec.TimedOut)
+			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			require.NoError(t, err)
+			defer conn.Close()
+			_, err = io.WriteString(conn, "POST /upload HTTP/1.1\r\nHost: test\r\nContent-Length: 8\r\n\r\nslow")
+			require.NoError(t, err)
+			// Past the server's ReadTimeout, within the endpoint's timeout.
+			time.Sleep(200 * time.Millisecond)
+			_, _ = io.WriteString(conn, "body")
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if tc.readErr {
+				// The server's ReadTimeout cut the body off.
+				require.NoError(t, err)
+				require.Equal(t, http.StatusRequestTimeout, resp.StatusCode)
+				return
+			}
+			require.NoError(t, err)
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, "slowbody", string(body))
+		})
+	}
 }
 
 func TestNoTimeoutOverridesServerWriteTimeout(t *testing.T) {
@@ -321,7 +336,7 @@ func TestDeadlinesDoNotOutliveTheRequest(t *testing.T) {
 		return reused
 	}
 	get()
-	// Past the first request's read and write deadlines.
+	// Past the first request's write deadline.
 	time.Sleep(200 * time.Millisecond)
 	require.True(t, get(), "the idle connection is reused and serves the next request")
 }
@@ -371,17 +386,13 @@ func TestTimeoutDoesNotCancelTheConnectionsNextRequest(t *testing.T) {
 		})
 	}}
 	h := timeoutRegistry(httpregistry.Config{Stages: []httpregistry.Stage{readFirst}}, httpregistry.RequestPolicy{Timeout: 200 * time.Millisecond}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/slow-noread" {
-			_, _ = io.ReadAll(r.Body)
-		}
+		_, _ = io.ReadAll(r.Body)
 		if r.URL.Path == "/next" {
 			_, _ = io.WriteString(w, fmt.Sprint(r.Context().Err()))
 			return
 		}
 		<-r.Context().Done()
-		// Past the read deadline (deadline + 100ms), before the write
-		// deadline (deadline + 200ms).
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	})
 	// Wrappers outside the registry.
 	maxBytes := func(h http.Handler) http.Handler { return http.MaxBytesHandler(h, 1<<20) }
@@ -396,11 +407,6 @@ func TestTimeoutDoesNotCancelTheConnectionsNextRequest(t *testing.T) {
 		name, method, body string
 		readFirst          bool
 		outer              func(http.Handler) http.Handler
-		// noRead leaves the body to the outer reader alone, so the
-		// registry never sees it finished: its read deadline may fire
-		// during net/http's background read, and the connection is closed
-		// rather than reused.
-		noRead bool
 	}{
 		{name: "no body", method: "GET"},
 		{name: "body read by the handler", method: "POST", body: "data"},
@@ -408,7 +414,6 @@ func TestTimeoutDoesNotCancelTheConnectionsNextRequest(t *testing.T) {
 		{name: "no body under MaxBytesHandler", method: "GET", outer: maxBytes},
 		{name: "body under MaxBytesHandler", method: "POST", body: "data", outer: maxBytes},
 		{name: "body read outside the registry", method: "POST", body: "data", outer: readOutside},
-		{name: "body read only outside the registry", method: "POST", body: "data", outer: readOutside, noRead: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			served := h
@@ -421,14 +426,10 @@ func TestTimeoutDoesNotCancelTheConnectionsNextRequest(t *testing.T) {
 			if tc.readFirst {
 				client = &http.Client{Transport: headerTransport{client.Transport, "Read-First"}}
 			}
-			path := "/slow"
-			if tc.noRead {
-				path = "/slow-noread"
-			}
-			body, _ := getReused(t, client, tc.method, srv.URL+path, tc.body)
+			body, _ := getReused(t, client, tc.method, srv.URL+"/slow", tc.body)
 			require.Equal(t, "Service Unavailable\n", body)
 			body, reused := getReused(t, client, "GET", srv.URL+"/next", "")
-			require.Equal(t, !tc.noRead, reused)
+			require.True(t, reused)
 			require.Equal(t, "<nil>", body, "the next request's context is live")
 		})
 	}

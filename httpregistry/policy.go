@@ -22,9 +22,11 @@ type RequestPolicy struct {
 	CrossOrigin CrossOriginMode `json:"cross_origin"`
 	// Timeout bounds the request, counted from its arrival: a positive
 	// duration, or NoTimeout. Zero takes the default. At the deadline the
-	// request's context ends; reading the body fails shortly after, and the
-	// response must be written within a further Timeout. The inventory
-	// reports it as a string such as "30s", or "none".
+	// request's context ends, and the response must be written within a
+	// further Timeout. It does not bound reading the body: that is the
+	// server's ReadTimeout. NoTimeout also lifts the server's ReadTimeout
+	// and WriteTimeout for the request. The inventory reports it as a
+	// string such as "30s", or "none".
 	Timeout time.Duration `json:"-"`
 }
 
