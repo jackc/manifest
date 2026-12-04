@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,7 +68,7 @@ func serveAll(cfg httpregistry.Config, h http.Handler) http.Handler {
 
 func slogConfig(level slog.Level) (httpregistry.Config, *logs) {
 	logger, out := newLogger(level)
-	return httpregistry.Config{Log: httpregistry.SlogLog(logger, httpregistry.SlogOptions{})}, out
+	return httpregistry.Config{Log: httpregistry.SlogLog(logger)}, out
 }
 
 func serve(h http.Handler, r *http.Request) *httptest.ResponseRecorder {
@@ -102,19 +103,22 @@ func TestSlogLogWritesOneRecordPerRequest(t *testing.T) {
 	require.NotContains(t, out.buf.String(), "secret", "the query string is never logged")
 }
 
-func TestSlogLogOptionsAndUnmatched(t *testing.T) {
+func TestSlogLogClientIPAndUnmatched(t *testing.T) {
 	logger, out := newLogger(slog.LevelInfo)
-	r := httpregistry.New(compiler, httpregistry.Config{Log: httpregistry.SlogLog(logger, httpregistry.SlogOptions{
-		ClientIP: func(*http.Request) string { return "203.0.113.9" },
-	})})
+	r := httpregistry.New(compiler, httpregistry.Config{
+		Log:      httpregistry.SlogLog(logger),
+		ClientIP: httpregistry.ClientIPConfig{TrustedProxies: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}},
+	})
 	h := r.Handler()
-	serve(h, httptest.NewRequest("GET", "/missing", nil))
+	req := httptest.NewRequest("GET", "/missing", nil)
+	req.Header.Set("X-Forwarded-For", "203.0.113.9")
+	serve(h, req)
 	rec := out.one(t)
 	require.Equal(t, "203.0.113.9", rec["client.ip"])
 	require.EqualValues(t, 404, rec["http.response.status_code"])
 	require.Equal(t, "WARN", rec["level"])
 	require.NotContains(t, rec, "http.route", "unmatched requests have no route")
-	require.Panics(t, func() { httpregistry.SlogLog(nil, httpregistry.SlogOptions{}) })
+	require.Panics(t, func() { httpregistry.SlogLog(nil) })
 }
 
 func TestHandlerThatWritesNothingIs200(t *testing.T) {
@@ -434,7 +438,7 @@ func TestPanicAfterHijackAborts(t *testing.T) {
 func TestRequestConfigInventoryAndValidation(t *testing.T) {
 	data, err := json.Marshal(httpregistry.New(compiler, httpregistry.Config{}).Inventory())
 	require.NoError(t, err)
-	require.Contains(t, string(data), `"recovered":"default","request_id":{"trust_incoming":false}`)
+	require.Contains(t, string(data), `"recovered":"default","request_id":{"trust_incoming":false},"client_ip":{"trusted_proxies":[]},"cross_origin":{"trusted_origins":[],"denied":"default"}`)
 	require.NotContains(t, string(data), "request_log")
 
 	cfg, _ := slogConfig(slog.LevelInfo)

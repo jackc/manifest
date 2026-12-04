@@ -65,10 +65,12 @@ type Inventory[M any] struct {
 	RequestLog string `json:"request_log,omitempty"`
 	// Recovered is "default" for the plain-text 500, "custom" for
 	// Config.Recovered.
-	Recovered string          `json:"recovered"`
-	RequestID RequestIDConfig `json:"request_id"`
-	Unmatched *UnmatchedEntry `json:"unmatched,omitzero"` // nil: ServeMux's plain 404 and 405
-	Endpoints []Entry[M]      `json:"endpoints"`
+	Recovered   string           `json:"recovered"`
+	RequestID   RequestIDConfig  `json:"request_id"`
+	ClientIP    ClientIPConfig   `json:"client_ip"`
+	CrossOrigin CrossOriginEntry `json:"cross_origin"`
+	Unmatched   *UnmatchedEntry  `json:"unmatched,omitzero"` // nil: ServeMux's plain 404 and 405
+	Endpoints   []Entry[M]       `json:"endpoints"`
 }
 
 // Config holds everything about a registry that is not an endpoint. The zero
@@ -90,10 +92,15 @@ type Config struct {
 	Recovered func(w http.ResponseWriter, r *http.Request)
 	// RequestID configures the ID assigned to every request.
 	RequestID RequestIDConfig
+	// ClientIP decides which address is the client's: see ClientIP.
+	ClientIP ClientIPConfig
+	// CrossOrigin configures the rejection of cross-origin requests at
+	// endpoints whose RequestPolicy.CrossOrigin is CrossOriginProtect.
+	CrossOrigin CrossOriginConfig
 	// Request and Response are the defaults for every endpoint and the
 	// unmatched handler. Zero fields take the library's defaults: a 1 MiB
-	// request body limit, buffered responses, and Cache-Control
-	// "private, no-cache" unless the handler sets its own.
+	// request body limit, cross-origin protection, buffered responses, and
+	// Cache-Control "private, no-cache" unless the handler sets its own.
 	Request  RequestPolicy
 	Response ResponsePolicy
 	// ResponseBufferBytes is the most a buffered response holds before it
@@ -178,6 +185,7 @@ func CustomFactory(factory func() (http.Handler, error)) Endpoint {
 type Registry[M any] struct {
 	compiler Compiler[M]
 	cfg      Config
+	cross    crossOrigin
 	// mux serves enabled endpoints. declared holds every pattern, disabled
 	// ones too, so a conflict panics whichever conditions are enabled.
 	mux      *http.ServeMux
@@ -195,7 +203,10 @@ func New[M any](compiler Compiler[M], cfg Config) *Registry[M] {
 	}
 	validateStages(cfg.Stages)
 	cfg.Stages = slices.Clone(cfg.Stages)
-	cfg.Request = resolveRequest(cfg.Request, RequestPolicy{MaxBodyBytes: defaultMaxBodyBytes})
+	cfg.ClientIP = resolveClientIP(cfg.ClientIP)
+	cross := newCrossOrigin(cfg.CrossOrigin)
+	cfg.CrossOrigin = CrossOriginConfig{}
+	cfg.Request = resolveRequest(cfg.Request, defaultRequest)
 	cfg.Response = resolveResponse(cfg.Response, defaultResponse)
 	switch {
 	case cfg.ResponseBufferBytes == 0:
@@ -222,6 +233,7 @@ func New[M any](compiler Compiler[M], cfg Config) *Registry[M] {
 	return &Registry[M]{
 		compiler: compiler,
 		cfg:      cfg,
+		cross:    cross,
 		mux:      http.NewServeMux(),
 		declared: http.NewServeMux(),
 		patterns: map[string]bool{},
@@ -277,7 +289,7 @@ func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 		}
 		// declared accepted the pattern alongside every other declaration,
 		// and mux holds a subset of them, so this cannot fail.
-		r.mux.Handle(pattern, enter(spec.Path, spec.Response, limitBody(spec.Request.MaxBodyBytes, wrap(handler, stages))))
+		r.mux.Handle(pattern, r.endpoint(spec.Path, spec.Request, spec.Response, wrap(handler, stages)))
 		r.patterns[pattern] = true
 	}
 	r.entries = append(r.entries, Entry[M]{
@@ -295,9 +307,9 @@ func (r *Registry[M]) Handler() http.Handler {
 			// A method-less "/" is less specific than every endpoint pattern,
 			// so it receives exactly the requests that would otherwise get
 			// ServeMux's 404 or 405.
-			r.mux.Handle("/", enter("", u.Response, limitBody(u.Request.MaxBodyBytes, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			r.mux.Handle("/", r.endpoint("", u.Request, u.Response, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				u.Handle(w, req, r.allowedMethods(req))
-			}))))
+			})))
 		}
 		r.handler = r.serveRequests(wrap(r.mux, r.cfg.Stages))
 	}
@@ -317,6 +329,12 @@ func MatchedPath(r *http.Request) string {
 		return st.matched
 	}
 	return ""
+}
+
+// endpoint applies the registry's request handling for a matched route
+// around next, the endpoint's stages and handler.
+func (r *Registry[M]) endpoint(path string, req RequestPolicy, resp ResponsePolicy, next http.Handler) http.Handler {
+	return enter(path, resp, r.cross.wrap(req.CrossOrigin, limitBody(req.MaxBodyBytes, next)))
 }
 
 // enter records the endpoint's route and response policy before its stages
@@ -378,12 +396,14 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		return strings.Compare(a.Method, b.Method)
 	})
 	inventory := Inventory[M]{
-		SchemaVersion:       5,
+		SchemaVersion:       6,
 		DefaultRequest:      r.cfg.Request,
 		DefaultResponse:     r.cfg.Response,
 		ResponseBufferBytes: r.cfg.ResponseBufferBytes,
 		Recovered:           "default",
 		RequestID:           r.cfg.RequestID,
+		ClientIP:            ClientIPConfig{TrustedProxies: slices.Clone(r.cfg.ClientIP.TrustedProxies)},
+		CrossOrigin:         CrossOriginEntry{TrustedOrigins: slices.Clone(r.cross.entry.TrustedOrigins), Denied: r.cross.entry.Denied},
 		Endpoints:           entries,
 	}
 	if r.cfg.Log != nil {

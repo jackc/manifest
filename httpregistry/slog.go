@@ -4,29 +4,23 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 )
 
-// SlogOptions configures SlogLog. Every field is optional.
-type SlogOptions struct {
-	// ClientIP returns the address logged as client.ip. The default is the
-	// host part of r.RemoteAddr, which behind a proxy is the proxy.
-	ClientIP func(r *http.Request) string
-}
-
 // SlogLog returns a RequestLog named "slog" that writes one record per
 // request to logger, with Elastic Common Schema attribute names.
-func SlogLog(logger *slog.Logger, opts SlogOptions) *RequestLog {
+// client.ip is RequestRecord.ClientIP, or r.RemoteAddr when that is not an
+// IP address.
+func SlogLog(logger *slog.Logger) *RequestLog {
 	if logger == nil {
 		panic("httpregistry: nil logger")
 	}
 	return &RequestLog{Name: "slog", Write: func(ctx context.Context, rec RequestRecord) {
-		writeSlog(ctx, logger, opts, rec)
+		writeSlog(ctx, logger, rec)
 	}}
 }
 
-func writeSlog(ctx context.Context, logger *slog.Logger, opts SlogOptions, rec RequestRecord) {
+func writeSlog(ctx context.Context, logger *slog.Logger, rec RequestRecord) {
 	panicked := rec.Panic != nil
 	aborted := rec.Panic == http.ErrAbortHandler
 	var level slog.Level
@@ -45,13 +39,9 @@ func writeSlog(ctx context.Context, logger *slog.Logger, opts SlogOptions, rec R
 	}
 	r := rec.Request
 	path := r.URL.EscapedPath()
-	var clientIP string
-	if opts.ClientIP != nil {
-		clientIP = opts.ClientIP(r)
-	} else if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		clientIP = host
-	} else {
-		clientIP = r.RemoteAddr
+	clientIP := r.RemoteAddr
+	if rec.ClientIP.IsValid() {
+		clientIP = rec.ClientIP.String()
 	}
 	attrs := make([]slog.Attr, 0, 12+len(rec.Attrs))
 	attrs = append(attrs,

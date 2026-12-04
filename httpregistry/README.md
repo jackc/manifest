@@ -10,7 +10,9 @@ of Manifest and imports neither application code nor the `action` package. It ca
   routing, and inventory.
 - `requests.go` wraps every request: request ID, panic recovery, and the
   per-request record. `response.go` is the response writer it installs, and
-  `slog.go` is `SlogLog`, the ready-made record writer.
+  `slog.go` is `SlogLog`, the ready-made record writer. `clientip.go`
+  determines the client's address, and `crossorigin.go` rejects cross-origin
+  requests.
 - `binding.go` defines the public binding types. `Bind` assembles the endpoint;
   `operationHandler` decodes parameters, invokes the typed operation, and writes
   its response. These are the only binding functions with generic type parameters.
@@ -103,12 +105,14 @@ stages run, whatever the configuration. It:
    `X-Request-Id` of 1 to 64 characters from `[A-Za-z0-9._:-]` keeps that ID.
    Enable it only behind a proxy that sets or strips the header, since
    clients otherwise choose their own IDs;
-2. installs one response writer for every stage and handler, matched or not.
+2. determines the client's address, available as `ClientIP(ctx)` (see
+   [Client IP](#client-ip));
+3. installs one response writer for every stage and handler, matched or not.
    It records the status and body size and holds or streams the response as
    the response policy says (see [Request and response policies](#request-and-response-policies));
-3. recovers panics from global stages, endpoint stages, handlers, and the
+4. recovers panics from global stages, endpoint stages, handlers, and the
    unmatched handler;
-4. passes a `RequestRecord` to `Config.Log`, if set, once the request finishes.
+5. passes a `RequestRecord` to `Config.Log`, if set, once the request finishes.
 
 ### The record
 
@@ -119,6 +123,7 @@ context and a `RequestRecord`:
 |---|---|
 | `Request` | the request as the registry received it |
 | `ID` | the request ID |
+| `ClientIP` | the client's address, as `ClientIP(ctx)` returns it |
 | `Route` | the declared path of the endpoint that served it; empty when unmatched |
 | `Status` | the final status sent; 200 when the handler wrote nothing; 0 when none was sent |
 | `Bytes` | body bytes sent, after any compression; 0 for `HEAD` |
@@ -163,7 +168,7 @@ logged it. Nothing else is logged.
 
 ### SlogLog
 
-`SlogLog(logger, SlogOptions{ClientIP})` returns a `RequestLog` named `slog`
+`SlogLog(logger)` returns a `RequestLog` named `slog`
 that writes one record per request:
 
 | Attribute | Value |
@@ -173,7 +178,7 @@ that writes one record per request:
 | `http.request.method` | the method |
 | `url.path` | the escaped path, never the query string |
 | `http.route` | the route, when matched |
-| `client.ip` | `SlogOptions.ClientIP`'s result, otherwise the host of `RemoteAddr` |
+| `client.ip` | `RequestRecord.ClientIP`, or `RemoteAddr` when that is not an IP address |
 | `user_agent.original` | the `User-Agent` header |
 | `http.response.status_code` | the status |
 | `http.response.body.bytes` | body bytes written |
@@ -190,10 +195,30 @@ working. The level is `ERROR` for a 5xx status or a panic, `INFO` for 429,
 otherwise. The logger's handler decides which levels are written, and a record
 it would discard is not built.
 
+### Client IP
+
+`Config.ClientIP`, a `ClientIPConfig`, decides which address is the client's.
+By default it is the connection's peer, the host of `RemoteAddr`. Behind a
+reverse proxy the peer is the proxy, so every client would share one address:
+list the proxy's networks in `TrustedProxies`, such as `127.0.0.1/32` and
+`::1/128` for a Caddy on the same host.
+
+When the peer is in a trusted network, the registry reads `X-Forwarded-For`
+from the right (later header lines first), skipping trusted addresses, and
+takes the first address outside them as the client. Addresses to its left
+were written by the client and are ignored. An entry that is not an address,
+optionally with a port, ends the search, as does the end of the header; the
+client is then the last trusted address read. IPv4-mapped IPv6 addresses are
+unmapped and zones dropped. `ClientIP(ctx)` and `RequestRecord.ClientIP` are
+the zero `netip.Addr` when the peer is not an IP address, such as on a Unix
+socket. Only `X-Forwarded-For` is read; `Forwarded` and `X-Real-IP` are not.
+
+The inventory reports the trusted networks, masked, as `client_ip`.
+
 ### Migrating from go-chi/httplog and chi's RequestID
 
 The stages `request-id`, `response-request-id`, and `request-log-and-recovery`
-are removed; `Config.Log: SlogLog(logger, …)` replaces them, and the registry
+are removed; `Config.Log: SlogLog(logger)` replaces them, and the registry
 handles IDs and recovery itself.
 
 - `middleware.GetReqID(ctx)` becomes `httpregistry.RequestID(ctx)`.
@@ -209,6 +234,8 @@ handles IDs and recovery itself.
   `http.response.headers`. A stage that needs one adds it with `AddLogAttrs`.
 - A recovered panic now answers with `Recovered`'s body instead of an empty
   500, and a panic after the response started aborts the connection.
+- `SlogOptions.ClientIP` is gone: set `Config.ClientIP.TrustedProxies`, and
+  read the address anywhere with `ClientIP(ctx)`.
 
 ## Request and response policies
 
@@ -222,6 +249,7 @@ the concrete values. Invalid values panic.
 | Setting | Library default |
 |---|---|
 | `RequestPolicy.MaxBodyBytes` | 1 MiB |
+| `RequestPolicy.CrossOrigin` | `CrossOriginProtect` |
 | `ResponsePolicy.Buffer` | `Buffered` |
 | `ResponsePolicy.CacheControl` | `{Mode: CacheDefault, Value: "private, no-cache"}` |
 | `ResponsePolicy.ETag` | `ETagContent` |
@@ -239,6 +267,33 @@ custom handlers, and bindings are all bounded; `NoBodyLimit` installs no
 wrapper. Global stages run before routing and are not bounded. Reading past
 the limit fails with `*http.MaxBytesError`; a handler that never reads the
 body is unaffected. A binding reports that error as an `InputError`.
+
+### Cross-origin protection
+
+With `CrossOrigin: CrossOriginProtect`, the registry rejects a request that a
+browser marks as cross-origin, using `http.CrossOriginProtection`, before the
+endpoint's stages run. That stops cross-site request forgery against
+endpoints that act on cookies. `GET`, `HEAD`, and `OPTIONS` are always
+accepted, so they must not change state. A request is cross-origin when its
+`Sec-Fetch-Site` is anything but `same-origin` or `none`, or, without that
+header, when its `Origin` host differs from its `Host`. A request with
+neither header, such as one from a non-browser client, is accepted, so
+bearer-token and server-to-server endpoints work unchanged. Behind a reverse
+proxy, the proxy must pass the original `Host`, as Caddy does by default.
+
+`CrossOriginAllow` installs no check. Declare it only for an endpoint that
+browsers on other sites must reach and that does not act on the browser's
+cookies; the inventory lists every such endpoint.
+
+`Config.CrossOrigin`, a `CrossOriginConfig`, applies to every protected
+endpoint. `TrustedOrigins` lists origins, such as
+`https://admin.example.com`, whose requests are accepted although
+cross-origin; an invalid origin panics. `Denied` writes the response to a
+rejected request; the default is a plain-text 403. Either way the
+rejection's reason is the request's log error. Global stages run before
+routing, so they see a request that is then rejected. The inventory reports
+the trusted origins and whether `Denied` is `default` or `custom` as
+`cross_origin`.
 
 ### Buffering
 

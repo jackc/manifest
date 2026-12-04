@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/netip"
 	"runtime"
 	"sync"
 	"time"
@@ -31,6 +32,8 @@ type RequestRecord struct {
 	// Request is the request as the registry received it.
 	Request *http.Request
 	ID      string
+	// ClientIP is the client address, as ClientIP returns it.
+	ClientIP netip.Addr
 	// Route is the declared path of the endpoint that served the request,
 	// or "" when no endpoint matched.
 	Route string
@@ -64,12 +67,13 @@ type RequestRecord struct {
 type requestKey struct{}
 
 type requestState struct {
-	id      string
-	matched string
-	policy  ResponsePolicy // the entered endpoint's, or the registry default
-	mu      sync.Mutex
-	attrs   []slog.Attr
-	err     error
+	id       string
+	clientIP netip.Addr
+	matched  string
+	policy   ResponsePolicy // the entered endpoint's, or the registry default
+	mu       sync.Mutex
+	attrs    []slog.Attr
+	err      error
 }
 
 func stateOf(ctx context.Context) *requestState {
@@ -138,7 +142,7 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 		// A recovered panic's response drops headers the handler set, such
 		// as a cookie from an operation that did not finish.
 		headers := w.Header().Clone()
-		st := &requestState{id: id, policy: cfg.Response}
+		st := &requestState{id: id, clientIP: cfg.ClientIP.clientIP(req), policy: cfg.Response}
 		ctx := context.WithValue(req.Context(), requestKey{}, st)
 		rw := &responseWriter{ResponseWriter: w, req: req, st: st, limit: cfg.ResponseBufferBytes}
 
@@ -177,6 +181,7 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 			rec := RequestRecord{
 				Request:           req,
 				ID:                id,
+				ClientIP:          st.clientIP,
 				Route:             st.matched,
 				Status:            status,
 				Bytes:             rw.bytes,

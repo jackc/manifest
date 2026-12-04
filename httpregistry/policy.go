@@ -15,6 +15,9 @@ type RequestPolicy struct {
 	// MaxBodyBytes caps the request body: a positive byte count, or
 	// NoBodyLimit. Zero takes the default.
 	MaxBodyBytes int64 `json:"max_body_bytes"`
+	// CrossOrigin decides whether unsafe cross-origin browser requests are
+	// rejected before the endpoint's stages run.
+	CrossOrigin CrossOriginMode `json:"cross_origin"`
 }
 
 // BufferMode decides when a response is sent.
@@ -102,6 +105,11 @@ const (
 	defaultGzipLevel = 6
 )
 
+var defaultRequest = RequestPolicy{
+	MaxBodyBytes: defaultMaxBodyBytes,
+	CrossOrigin:  CrossOriginProtect,
+}
+
 var defaultResponse = ResponsePolicy{
 	Buffer:       Buffered,
 	CacheControl: CacheControl{Mode: CacheDefault, Value: "private, no-cache"},
@@ -117,6 +125,14 @@ func resolveRequest(p, defaults RequestPolicy) RequestPolicy {
 		p.MaxBodyBytes = defaults.MaxBodyBytes
 	case p.MaxBodyBytes < 0 && p.MaxBodyBytes != NoBodyLimit:
 		panic("httpregistry: request body limit must be positive or NoBodyLimit")
+	}
+	if p.CrossOrigin == "" {
+		p.CrossOrigin = defaults.CrossOrigin
+	}
+	switch p.CrossOrigin {
+	case CrossOriginProtect, CrossOriginAllow:
+	default:
+		panic(fmt.Sprintf("httpregistry: unknown cross-origin mode %q", p.CrossOrigin))
 	}
 	return p
 }
