@@ -59,14 +59,21 @@ func newCrossOrigin(c CrossOriginConfig) crossOrigin {
 	if co.entry.TrustedOrigins == nil {
 		co.entry.TrustedOrigins = []string{}
 	}
-	for _, o := range c.TrustedOrigins {
-		if err := co.protection.AddTrustedOrigin(o); err != nil {
-			panic("httpregistry: " + err.Error())
+	for i, o := range c.TrustedOrigins {
+		// An origin with user information may hold a password, and the
+		// errors of url.Parse and AddTrustedOrigin quote the whole value, so
+		// it is checked first and never quoted.
+		u, err := url.Parse(o)
+		if err != nil {
+			panic(fmt.Sprintf("httpregistry: trusted origin %d: %v", i, err.(*url.Error).Err))
 		}
 		// AddTrustedOrigin accepts user information, but a browser's Origin
 		// never carries it, so such an origin would never match.
-		if u, err := url.Parse(o); err != nil || u.User != nil {
-			panic(fmt.Sprintf("httpregistry: trusted origin %q has user information", o))
+		if u.User != nil {
+			panic(fmt.Sprintf("httpregistry: trusted origin %s://%s has user information", u.Scheme, u.Host))
+		}
+		if err := co.protection.AddTrustedOrigin(o); err != nil {
+			panic("httpregistry: " + err.Error())
 		}
 	}
 	if co.denied == nil {

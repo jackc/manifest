@@ -105,10 +105,16 @@ func TestCrossOriginConfig(t *testing.T) {
 	require.Panics(t, func() {
 		httpregistry.New(compiler, httpregistry.Config{CrossOrigin: httpregistry.CrossOriginConfig{TrustedOrigins: []string{"https://admin.example/path"}}})
 	})
-	for _, o := range []string{"https://user@admin.example", "https://user:pw@admin.example"} {
-		require.PanicsWithValue(t, `httpregistry: trusted origin "`+o+`" has user information`, func() {
-			httpregistry.New(compiler, httpregistry.Config{CrossOrigin: httpregistry.CrossOriginConfig{TrustedOrigins: []string{o}}})
-		})
+	// A password in a rejected origin never reaches the panic message.
+	for o, want := range map[string]string{
+		"https://user@admin.example":             "httpregistry: trusted origin https://admin.example has user information",
+		"https://user:secret@admin.example":      "httpregistry: trusted origin https://admin.example has user information",
+		"https://user:secret@admin.example/path": "httpregistry: trusted origin https://admin.example has user information",
+		"https://user:secret@admin.example:bad":  `httpregistry: trusted origin 1: invalid port ":bad" after host`,
+	} {
+		require.PanicsWithValue(t, want, func() {
+			httpregistry.New(compiler, httpregistry.Config{CrossOrigin: httpregistry.CrossOriginConfig{TrustedOrigins: []string{"https://ok.example", o}}})
+		}, o)
 	}
 }
 
