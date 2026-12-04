@@ -300,7 +300,8 @@ registry:
 The timeout bounds the handler's work, not the client: the registry sets no
 read deadline. A client that trickles the request body is bounded by
 `http.Server`'s `ReadTimeout` (or by the proxy in front), which `net/http`
-coordinates with its own connection handling; a body read it cuts off fails
+coordinates with its own connection handling, and which `httpserver` sets by
+default; a body read it cuts off fails
 with a timeout `net.Error`, which a binding reports as an `InputError`. An
 endpoint that accepts a long upload declares `NoTimeout` and enforces its own
 limit.

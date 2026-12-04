@@ -26,6 +26,11 @@ Applications own their dependencies, metadata, and policy semantics.
   Streamable HTTP endpoint (Origin check, RFC 6750 challenges, per-user POST
   limits) around an application's token verifier, and the SDK handler options
   it makes safe. See the [MCP over HTTP contract](mcphttp/README.md).
+- `github.com/jackc/manifest/httpserver`: runs a handler, usually a
+  registry's, with server timeouts and header limits chosen to fit the
+  registry's per-endpoint timeouts, and graceful shutdown on SIGINT, SIGTERM,
+  or context cancellation within a grace period. See the
+  [HTTP server contract](httpserver/README.md).
 
 The packages are independent by default. HTTP and MCP bindings accept
 structural operation interfaces, so applications can adapt their action
