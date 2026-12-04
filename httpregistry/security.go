@@ -1,0 +1,180 @@
+package httpregistry
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+)
+
+// SecurityMode decides whether the registry sets security headers.
+type SecurityMode string
+
+const (
+	// SecurityDefault sets each header the policy declares when the handler
+	// set none of that name, so a handler can replace any one of them.
+	SecurityDefault SecurityMode = "default"
+	// SecurityOff sets no security headers and takes none.
+	SecurityOff SecurityMode = "off"
+)
+
+// SecurityHeaders is a security header policy, taken whole like Compression:
+// a zero Mode takes the registry's SecurityHeaders, and then every header
+// must be empty too. With SecurityDefault, an empty field sends no header of
+// that name; at least one must be set. Values are checked when the policy is
+// resolved, and invalid ones panic.
+type SecurityHeaders struct {
+	Mode SecurityMode `json:"mode"`
+	// ContentTypeOptions is X-Content-Type-Options; only "nosniff".
+	ContentTypeOptions string `json:"x_content_type_options,omitempty"`
+	// ContentSecurityPolicy is Content-Security-Policy.
+	ContentSecurityPolicy string `json:"content_security_policy,omitempty"`
+	// ReferrerPolicy is Referrer-Policy: one or more policy tokens, such as
+	// "no-referrer", separated by commas.
+	ReferrerPolicy string `json:"referrer_policy,omitempty"`
+	// CrossOriginResourcePolicy is Cross-Origin-Resource-Policy:
+	// "same-origin", "same-site", or "cross-origin".
+	CrossOriginResourcePolicy string `json:"cross_origin_resource_policy,omitempty"`
+	// CrossOriginOpenerPolicy is Cross-Origin-Opener-Policy: "same-origin",
+	// "same-origin-allow-popups", "noopener-allow-popups", or "unsafe-none".
+	CrossOriginOpenerPolicy string `json:"cross_origin_opener_policy,omitempty"`
+	// FrameOptions is X-Frame-Options: "DENY" or "SAMEORIGIN". CSP's
+	// frame-ancestors supersedes it in current browsers.
+	FrameOptions string `json:"x_frame_options,omitempty"`
+	// PermissionsPolicy is Permissions-Policy.
+	PermissionsPolicy string `json:"permissions_policy,omitempty"`
+	// StrictTransportSecurity is Strict-Transport-Security; it must contain
+	// max-age. Leave it to the TLS-terminating proxy where there is one.
+	StrictTransportSecurity string `json:"strict_transport_security,omitempty"`
+}
+
+// defaultSecurityHeaders suit an API: nothing a browser renders from the
+// response may load anything or be framed, and no other site may embed it.
+var defaultSecurityHeaders = SecurityHeaders{
+	Mode:                      SecurityDefault,
+	ContentTypeOptions:        "nosniff",
+	ContentSecurityPolicy:     "default-src 'none'; frame-ancestors 'none'",
+	ReferrerPolicy:            "no-referrer",
+	CrossOriginResourcePolicy: "same-origin",
+}
+
+// DefaultSecurityHeaders returns the library's SecurityHeaders, to start an
+// endpoint's or the registry's own from:
+//
+//	s := httpregistry.DefaultSecurityHeaders()
+//	s.FrameOptions = "DENY"
+func DefaultSecurityHeaders() SecurityHeaders { return defaultSecurityHeaders }
+
+// securityHeader is one SecurityHeaders field and how it is validated.
+type securityHeader struct {
+	name  string // canonical header name
+	value func(*SecurityHeaders) *string
+	valid func(string) bool
+}
+
+var securityHeaderFields = []securityHeader{
+	{"X-Content-Type-Options", func(s *SecurityHeaders) *string { return &s.ContentTypeOptions }, oneOf("nosniff")},
+	{"Content-Security-Policy", func(s *SecurityHeaders) *string { return &s.ContentSecurityPolicy }, validFieldValue},
+	{"Referrer-Policy", func(s *SecurityHeaders) *string { return &s.ReferrerPolicy }, validReferrerPolicy},
+	{"Cross-Origin-Resource-Policy", func(s *SecurityHeaders) *string { return &s.CrossOriginResourcePolicy }, oneOf("same-origin", "same-site", "cross-origin")},
+	{"Cross-Origin-Opener-Policy", func(s *SecurityHeaders) *string { return &s.CrossOriginOpenerPolicy }, oneOf("same-origin", "same-origin-allow-popups", "noopener-allow-popups", "unsafe-none")},
+	{"X-Frame-Options", func(s *SecurityHeaders) *string { return &s.FrameOptions }, oneOf("DENY", "SAMEORIGIN")},
+	{"Permissions-Policy", func(s *SecurityHeaders) *string { return &s.PermissionsPolicy }, validFieldValue},
+	{"Strict-Transport-Security", func(s *SecurityHeaders) *string { return &s.StrictTransportSecurity }, validHSTS},
+}
+
+// resolveSecurityHeaders takes defaults when s is zero and validates the
+// result.
+func resolveSecurityHeaders(s, defaults SecurityHeaders) SecurityHeaders {
+	if s.Mode == "" {
+		if s != (SecurityHeaders{}) {
+			panic("httpregistry: security headers require a mode")
+		}
+		s = defaults
+	}
+	set := 0
+	for _, f := range securityHeaderFields {
+		v := *f.value(&s)
+		if v == "" {
+			continue
+		}
+		set++
+		if s.Mode == SecurityOff {
+			panic("httpregistry: security mode off takes no headers")
+		}
+		if !f.valid(v) {
+			panic(fmt.Sprintf("httpregistry: invalid %s value %q", f.name, v))
+		}
+	}
+	switch s.Mode {
+	case SecurityDefault:
+		if set == 0 {
+			panic("httpregistry: security mode default requires a header")
+		}
+	case SecurityOff:
+	default:
+		panic(fmt.Sprintf("httpregistry: unknown security mode %q", s.Mode))
+	}
+	return s
+}
+
+// apply sets each declared header the handler did not set.
+func (s SecurityHeaders) apply(h http.Header) {
+	if s.Mode != SecurityDefault {
+		return
+	}
+	for _, f := range securityHeaderFields {
+		if v := *f.value(&s); v != "" && len(h[f.name]) == 0 {
+			h[f.name] = []string{v}
+		}
+	}
+}
+
+func oneOf(values ...string) func(string) bool {
+	return func(v string) bool {
+		for _, ok := range values {
+			if v == ok {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// validFieldValue accepts visible ASCII, spaces, and tabs, with no leading
+// or trailing whitespace: RFC 9110's field-value without obs-text.
+func validFieldValue(v string) bool {
+	if v == "" || v != strings.TrimSpace(v) {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if c := v[i]; c != '\t' && (c < ' ' || c > '~') {
+			return false
+		}
+	}
+	return true
+}
+
+var referrerPolicies = oneOf("no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin",
+	"same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url")
+
+func validReferrerPolicy(v string) bool {
+	for p := range strings.SplitSeq(v, ",") {
+		if !referrerPolicies(strings.TrimSpace(p)) {
+			return false
+		}
+	}
+	return true
+}
+
+func validHSTS(v string) bool {
+	if !validFieldValue(v) {
+		return false
+	}
+	for d := range strings.SplitSeq(v, ";") {
+		name, _, _ := strings.Cut(strings.TrimSpace(d), "=")
+		if strings.EqualFold(strings.TrimSpace(name), "max-age") {
+			return true
+		}
+	}
+	return false
+}

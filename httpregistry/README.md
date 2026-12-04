@@ -11,8 +11,8 @@ of Manifest and imports neither application code nor the `action` package. It ca
 - `requests.go` wraps every request: request ID, panic recovery, and the
   per-request record. `response.go` is the response writer it installs, and
   `slog.go` is `SlogLog`, the ready-made record writer. `clientip.go`
-  determines the client's address, and `crossorigin.go` rejects cross-origin
-  requests.
+  determines the client's address, `crossorigin.go` rejects cross-origin
+  requests, and `security.go` holds the security header policy.
 - `binding.go` defines the public binding types. `Bind` assembles the endpoint;
   `operationHandler` decodes parameters, invokes the typed operation, and writes
   its response. These are the only binding functions with generic type parameters.
@@ -257,6 +257,7 @@ the concrete values. Invalid values panic.
 | `ResponsePolicy.CacheControl` | `{Mode: CacheDefault, Value: "private, no-cache"}` |
 | `ResponsePolicy.ETag` | `ETagContent` |
 | `ResponsePolicy.Compress` | `{Mode: CompressGzip, Level: 6}` |
+| `ResponsePolicy.SecurityHeaders` | `DefaultSecurityHeaders()`: `nosniff`, a CSP that allows nothing, `no-referrer`, and `same-origin` resources |
 | `Config.ResponseBufferBytes` | 1 MiB |
 
 Responses a `ServeMux` 404 or 405 produces, and anything sent before routing,
@@ -400,6 +401,58 @@ endpoints and responses sent early are never compressed. Clients built on
 Go's `http.Client` ask for gzip and decompress it themselves;
 `httptest.NewRequest` sends no `Accept-Encoding`, so tests built on it see
 uncompressed responses.
+
+### Security headers
+
+`SecurityHeaders` sets browser security headers on every response the
+registry sends: buffered or streamed, a 304, a recovered panic's response, a
+cross-origin rejection, and the unmatched handler's, `ServeMux`'s 404, 405, and
+redirects (which take `Config.Response`). A hijacked connection that writes
+its own response gets none. Each header is a field, so the inventory shows
+every endpoint's effective headers by name:
+
+| Field | Header | Accepted values |
+|---|---|---|
+| `ContentTypeOptions` | `X-Content-Type-Options` | `nosniff` |
+| `ContentSecurityPolicy` | `Content-Security-Policy` | any header value |
+| `ReferrerPolicy` | `Referrer-Policy` | comma-separated policy tokens |
+| `CrossOriginResourcePolicy` | `Cross-Origin-Resource-Policy` | `same-origin`, `same-site`, `cross-origin` |
+| `CrossOriginOpenerPolicy` | `Cross-Origin-Opener-Policy` | `same-origin`, `same-origin-allow-popups`, `noopener-allow-popups`, `unsafe-none` |
+| `FrameOptions` | `X-Frame-Options` | `DENY`, `SAMEORIGIN` |
+| `PermissionsPolicy` | `Permissions-Policy` | any header value |
+| `StrictTransportSecurity` | `Strict-Transport-Security` | a value with `max-age` |
+
+"Any header value" is visible ASCII, spaces, and tabs, without leading or
+trailing whitespace. An invalid value panics, quoting it.
+
+With `Mode: SecurityDefault`, each non-empty field is set when the response
+is sent, unless the handler set a header of that name; an empty field sends
+nothing. A handler therefore replaces one header and keeps the rest: an
+HTML page, such as an OAuth consent page, sets its own
+`Content-Security-Policy` and still gets `nosniff`. A recovered panic's
+response drops the handler's headers, so it gets the policy's.
+`SecurityOff` sets nothing and takes no fields.
+
+Like `Compression`, a `SecurityHeaders` is taken whole: a zero `Mode` takes
+the registry's, and fields without a `Mode` panic. An endpoint that declares
+one states its complete set. Start from `DefaultSecurityHeaders()` to change
+one header of the library's:
+
+```go
+s := httpregistry.DefaultSecurityHeaders()
+s.FrameOptions = "DENY"
+```
+
+The library default suits an API: `X-Content-Type-Options: nosniff`,
+`Content-Security-Policy: default-src 'none'; frame-ancestors 'none'` (a
+response a browser renders may load nothing and cannot be framed),
+`Referrer-Policy: no-referrer`, and `Cross-Origin-Resource-Policy:
+same-origin` (no other site may embed it). `Strict-Transport-Security` is
+off, since the TLS-terminating proxy is the place for it.
+
+These headers cover only what the registry serves. An SPA's HTML and assets
+served by Caddy, or any other proxy, need their headers in that proxy's
+configuration.
 
 ## Typed bindings
 

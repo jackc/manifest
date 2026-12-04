@@ -209,10 +209,11 @@ func TestResponsePolicyResolution(t *testing.T) {
 
 	noStore := httpregistry.CacheControl{Mode: httpregistry.CacheFixed, Value: "no-store"}
 	gzip6 := httpregistry.Compression{Mode: httpregistry.CompressGzip, Level: 6}
-	require.Equal(t, httpregistry.ResponsePolicy{Buffer: httpregistry.Buffered, CacheControl: noStore, ETag: httpregistry.ETagContent, Compress: gzip6}, inv.DefaultResponse,
+	security := httpregistry.DefaultSecurityHeaders()
+	require.Equal(t, httpregistry.ResponsePolicy{Buffer: httpregistry.Buffered, CacheControl: noStore, ETag: httpregistry.ETagContent, Compress: gzip6, SecurityHeaders: security}, inv.DefaultResponse,
 		"Config fields left zero take the library defaults")
 	require.Equal(t, inv.DefaultResponse, inv.Endpoints[0].Response)
-	require.Equal(t, httpregistry.ResponsePolicy{Buffer: httpregistry.Streaming, CacheControl: noStore, ETag: httpregistry.ETagContent, Compress: gzip6}, inv.Endpoints[1].Response,
+	require.Equal(t, httpregistry.ResponsePolicy{Buffer: httpregistry.Streaming, CacheControl: noStore, ETag: httpregistry.ETagContent, Compress: gzip6, SecurityHeaders: security}, inv.Endpoints[1].Response,
 		"fields are inherited one by one")
 	require.EqualValues(t, 1<<20, inv.ResponseBufferBytes)
 
@@ -222,6 +223,13 @@ func TestResponsePolicyResolution(t *testing.T) {
 		CacheControl: httpregistry.CacheControl{Mode: httpregistry.CacheDefault, Value: "private, no-cache"},
 		ETag:         httpregistry.ETagContent,
 		Compress:     httpregistry.Compression{Mode: httpregistry.CompressGzip, Level: 6},
+		SecurityHeaders: httpregistry.SecurityHeaders{
+			Mode:                      httpregistry.SecurityDefault,
+			ContentTypeOptions:        "nosniff",
+			ContentSecurityPolicy:     "default-src 'none'; frame-ancestors 'none'",
+			ReferrerPolicy:            "no-referrer",
+			CrossOriginResourcePolicy: "same-origin",
+		},
 	}, zero.DefaultResponse)
 }
 

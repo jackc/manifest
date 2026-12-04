@@ -95,6 +95,9 @@ type ResponsePolicy struct {
 	ETag ETagMode `json:"etag"`
 	// Compress decides whether and how the response is compressed.
 	Compress Compression `json:"compress"`
+	// SecurityHeaders are set on every response, streamed or buffered,
+	// unless the handler set its own.
+	SecurityHeaders SecurityHeaders `json:"security_headers"`
 }
 
 // Library defaults, used for Config fields left zero.
@@ -111,10 +114,11 @@ var defaultRequest = RequestPolicy{
 }
 
 var defaultResponse = ResponsePolicy{
-	Buffer:       Buffered,
-	CacheControl: CacheControl{Mode: CacheDefault, Value: "private, no-cache"},
-	ETag:         ETagContent,
-	Compress:     Compression{Mode: CompressGzip, Level: defaultGzipLevel},
+	Buffer:          Buffered,
+	CacheControl:    CacheControl{Mode: CacheDefault, Value: "private, no-cache"},
+	ETag:            ETagContent,
+	Compress:        Compression{Mode: CompressGzip, Level: defaultGzipLevel},
+	SecurityHeaders: defaultSecurityHeaders,
 }
 
 // resolveRequest fills p's zero fields from defaults and validates the
@@ -159,6 +163,7 @@ func resolveResponse(p, defaults ResponsePolicy) ResponsePolicy {
 		panic(fmt.Sprintf("httpregistry: unknown etag mode %q", p.ETag))
 	}
 	p.Compress = resolveCompression(p.Compress, defaults.Compress)
+	p.SecurityHeaders = resolveSecurityHeaders(p.SecurityHeaders, defaults.SecurityHeaders)
 	switch p.Buffer {
 	case Buffered, Streaming:
 	default:

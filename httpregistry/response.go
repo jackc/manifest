@@ -166,6 +166,7 @@ func (w *responseWriter) send(final bool) error {
 	h := w.Header()
 	policy := w.policy()
 	policy.applyCacheControl(h)
+	policy.SecurityHeaders.apply(h)
 	mayCompress := policy.Compress.Mode == CompressGzip && policy.Buffer == Buffered
 	if mayCompress {
 		// Every response of an endpoint that compresses varies on

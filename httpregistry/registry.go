@@ -99,8 +99,9 @@ type Config struct {
 	CrossOrigin CrossOriginConfig
 	// Request and Response are the defaults for every endpoint and the
 	// unmatched handler. Zero fields take the library's defaults: a 1 MiB
-	// request body limit, cross-origin protection, buffered responses, and
-	// Cache-Control "private, no-cache" unless the handler sets its own.
+	// request body limit, cross-origin protection, buffered responses,
+	// Cache-Control "private, no-cache" unless the handler sets its own, and
+	// API security headers (see SecurityHeaders).
 	Request  RequestPolicy
 	Response ResponsePolicy
 	// ResponseBufferBytes is the most a buffered response holds before it
@@ -396,7 +397,7 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		return strings.Compare(a.Method, b.Method)
 	})
 	inventory := Inventory[M]{
-		SchemaVersion:       6,
+		SchemaVersion:       7,
 		DefaultRequest:      r.cfg.Request,
 		DefaultResponse:     r.cfg.Response,
 		ResponseBufferBytes: r.cfg.ResponseBufferBytes,

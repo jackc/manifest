@@ -14,9 +14,11 @@ Applications own their dependencies, metadata, and policy semantics.
   actions bind to the HTTP and MCP registries without an application wrapper.
 - `github.com/jackc/manifest/httpregistry`: HTTP routing, metadata compilation,
   per-endpoint request body limits and cross-origin protection, client IPs
-  behind trusted proxies, response buffering, Cache-Control, ETags, gzip, request IDs, panic recovery, per-request
+  behind trusted proxies, response buffering, Cache-Control, ETags, gzip, security headers, request IDs, panic recovery, per-request
   log records, typed operation bindings, and inventories
-  derived from the same declarations that serve requests. See the [HTTP registry contract](httpregistry/README.md).
+  derived from the same declarations that serve requests. Its security
+  headers cover only responses the registry serves: an SPA whose HTML Caddy
+  serves needs those headers in the Caddy config. See the [HTTP registry contract](httpregistry/README.md).
 - `github.com/jackc/manifest/mcpregistry`: explicit MCP tool registration, typed
   and raw operation bindings, context policies, and an inventory of those same
   declarations. See the [MCP registry contract](mcpregistry/README.md).
