@@ -161,14 +161,20 @@ func (s *Server) Config() Config {
 // Run listens, if Config.Addr is set, and serves until ctx is done or, unless
 // Config.IgnoreSignals, the process receives SIGINT or SIGTERM. It then shuts
 // down gracefully: it stops accepting connections, closes idle ones, and waits
-// up to Config.ShutdownTimeout for in-flight requests to finish. A second
-// signal ends the wait early. Connections still active then are closed, and
+// up to Config.ShutdownTimeout for in-flight requests to finish. The second
+// signal received during Run ends the wait early; the first one does not,
+// even when ctx started the shutdown, since a signal.NotifyContext passed as
+// ctx sees the same signal. Connections still active then are closed, and
 // the context of their requests is canceled.
 //
+// If serving fails, for example because the listener stops accepting, Run
+// shuts down the same way, so connections already accepted do not go on
+// serving after it returns.
+//
 // Run returns nil after a complete graceful shutdown, an error wrapping
-// ErrShutdownIncomplete if connections had to be closed, or the error that
-// stopped it listening or serving. It does not wait for handlers whose
-// connections it closed to return.
+// ErrShutdownIncomplete if connections had to be closed, the error that
+// stopped it listening or serving, or an error from closing the listener.
+// It does not wait for handlers whose connections it closed to return.
 //
 // Requests' contexts carry ctx's values but are not canceled when ctx is,
 // so cancelling ctx lets in-flight requests finish.
@@ -199,13 +205,25 @@ func (s *Server) Run(ctx context.Context) error {
 	served := make(chan error, 1)
 	go func() { served <- s.http.Serve(ln) }()
 
+	var serveErr error
+	signalsSeen := 0
 	select {
 	case err := <-served:
-		return fmt.Errorf("httpserver: serve: %w", err)
+		serveErr = fmt.Errorf("httpserver: serve: %w", err)
 	case <-ctx.Done():
 	case <-signals:
+		signalsSeen = 1
 	}
+	err := s.shutdown(signals, signalsSeen, cancelBase)
+	if serveErr == nil {
+		<-served // http.ErrServerClosed once Shutdown has closed the listener.
+	}
+	return errors.Join(serveErr, err)
+}
 
+// shutdown shuts the server down gracefully, closing what remains when the
+// grace period expires or the second signal of the run arrives.
+func (s *Server) shutdown(signals <-chan os.Signal, signalsSeen int, cancelBase context.CancelFunc) error {
 	grace, cancelGrace := context.Background(), context.CancelFunc(func() {})
 	if s.cfg.ShutdownTimeout != NoTimeout {
 		grace, cancelGrace = context.WithTimeout(grace, s.cfg.ShutdownTimeout)
@@ -214,17 +232,27 @@ func (s *Server) Run(ctx context.Context) error {
 	defer cancelGrace()
 	defer cancelSignal(nil)
 	go func() {
-		select {
-		case sig := <-signals:
-			cancelSignal(fmt.Errorf("received a second signal, %s", sig))
-		case <-grace.Done():
+		for {
+			select {
+			case sig := <-signals:
+				signalsSeen++
+				if signalsSeen >= 2 {
+					cancelSignal(fmt.Errorf("received a second signal, %s", sig))
+					return
+				}
+			case <-grace.Done():
+				return
+			}
 		}
 	}()
 
 	err := s.http.Shutdown(grace)
-	<-served // http.ErrServerClosed once Shutdown has closed the listener.
-	if err == nil {
+	switch {
+	case err == nil:
 		return nil
+	case !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled):
+		// Requests drained, but closing the listener failed.
+		return fmt.Errorf("httpserver: close listener: %w", err)
 	}
 	cancelBase()
 	_ = s.http.Close()

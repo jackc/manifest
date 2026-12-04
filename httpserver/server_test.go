@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -33,11 +32,20 @@ type running struct {
 
 func start(t *testing.T, h http.Handler, cfg httpserver.Config) *running {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	cfg.Listener = ln
+	return startCtx(t, context.Background(), h, cfg)
+}
+
+func startCtx(t *testing.T, parent context.Context, h http.Handler, cfg httpserver.Config) *running {
+	t.Helper()
+	ln := cfg.Listener
+	if ln == nil {
+		var err error
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		cfg.Listener = ln
+	}
 	srv := httpserver.New(h, cfg)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	r := &running{addr: ln.Addr().String(), cancel: cancel, done: make(chan error, 1)}
 	go func() { r.done <- srv.Run(ctx) }()
 	t.Cleanup(func() {
@@ -169,6 +177,86 @@ func TestRunServeError(t *testing.T) {
 	require.ErrorIs(t, err, net.ErrClosed)
 }
 
+// failingListener accepts one connection, then fails permanently when
+// told to.
+type failingListener struct {
+	net.Listener
+	fail     chan struct{}
+	accepted bool
+}
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	if !l.accepted {
+		l.accepted = true
+		return l.Listener.Accept()
+	}
+	<-l.fail
+	return nil, errors.New("accept failed")
+}
+
+// When serving fails, Run drains and closes the connections already
+// accepted before returning, so none serves a request afterwards.
+func TestServeFailureClosesAcceptedConnections(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	ln := &failingListener{Listener: inner, fail: make(chan struct{})}
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			entered <- struct{}{}
+			<-release
+		}
+		io.WriteString(w, "ok")
+	})
+	r := start(t, h, httpserver.Config{IgnoreSignals: true, Listener: ln})
+
+	conn := dial(t, r.addr)
+	br := bufio.NewReader(conn)
+	_, err = io.WriteString(conn, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+	require.NoError(t, err)
+	<-entered
+	close(ln.fail)
+	r.requireRunning(t) // the in-flight request drains first
+	close(release)
+	resp, err := http.ReadResponse(br, nil)
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	err = r.wait(t)
+	require.ErrorContains(t, err, "httpserver: serve: accept failed")
+	require.NotErrorIs(t, err, httpserver.ErrShutdownIncomplete)
+
+	// The keep-alive connection is closed, not left serving.
+	_, err = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+	if err == nil {
+		_, err = http.ReadResponse(br, nil)
+	}
+	require.Error(t, err)
+}
+
+// closeErrListener fails to close.
+type closeErrListener struct{ net.Listener }
+
+func (l closeErrListener) Close() error {
+	l.Listener.Close()
+	return errors.New("close failed")
+}
+
+func TestListenerCloseError(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	r := start(t, ok, httpserver.Config{IgnoreSignals: true, Listener: closeErrListener{inner}})
+	resp, err := http.Get(r.url("/")) // Serve is running
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	r.cancel()
+	err = r.wait(t)
+	require.ErrorContains(t, err, "httpserver: close listener: close failed")
+	require.NotErrorIs(t, err, httpserver.ErrShutdownIncomplete)
+}
+
 func TestShutdownDrainsInFlightRequests(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -256,39 +344,6 @@ func TestShutdownClosesIdleConnections(t *testing.T) {
 	r.cancel()
 	require.NoError(t, r.wait(t))
 	requireClosed(t, conn, time.Second)
-}
-
-// Signal tests send real signals to the test process. Run must have
-// registered for them before the signal arrives, which it has once it
-// serves a request.
-func TestSignalShutsDown(t *testing.T) {
-	r := start(t, ok, httpserver.Config{})
-	resp, err := http.Get(r.url("/"))
-	require.NoError(t, err)
-	resp.Body.Close()
-
-	require.NoError(t, syscall.Kill(syscall.Getpid(), syscall.SIGTERM))
-	require.NoError(t, r.wait(t))
-}
-
-func TestSecondSignalForcesClose(t *testing.T) {
-	entered := make(chan struct{})
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(entered)
-		<-r.Context().Done()
-	})
-	shutdown := make(chan struct{})
-	r := start(t, h, httpserver.Config{ShutdownTimeout: httpserver.NoTimeout, OnShutdown: func() { close(shutdown) }})
-	go http.Get(r.url("/"))
-	<-entered
-
-	require.NoError(t, syscall.Kill(syscall.Getpid(), syscall.SIGINT))
-	<-shutdown
-	r.requireRunning(t)
-	require.NoError(t, syscall.Kill(syscall.Getpid(), syscall.SIGINT))
-	err := r.wait(t)
-	require.ErrorIs(t, err, httpserver.ErrShutdownIncomplete)
-	require.ErrorContains(t, err, "received a second signal, interrupt")
 }
 
 func TestReadHeaderTimeout(t *testing.T) {

@@ -100,11 +100,24 @@ When `ctx` is done or a signal arrives, `Run`:
    cancels the context of every request still running and closes their
    connections.
 
+"Second" counts every signal `Run` receives, including the one that started
+the shutdown. When `ctx` started it, the next signal counts as the first,
+because a `signal.NotifyContext` passed as `ctx` and `Run` each receive the
+same SIGTERM, and `Run` may see `ctx` done before its own copy arrives.
+That copy must not cut the drain short.
+
+If serving fails, for example because the listener's `Accept` fails
+permanently, `Run` shuts down the same way before returning. Connections
+it had already accepted therefore stop serving before the caller tears
+down what the handler depends on.
+
 `Run` returns nil after a complete graceful shutdown. When it had to close
 connections, it returns an error wrapping `ErrShutdownIncomplete` that says
 why: `grace period of 30s expired` or `received a second signal,
-interrupt`. It returns other errors when it cannot listen or serving fails,
-and `ErrRunCalled` if called again. It does not wait for handlers whose
+interrupt`. It returns other errors when it cannot listen, when serving
+fails, or when closing the listener fails after requests drained, and
+`ErrRunCalled` if called again. When serving fails and shutdown is also
+incomplete, it returns both errors joined. It does not wait for handlers whose
 connections it closed to return.
 
 A request's context carries `ctx`'s values but is not canceled when `ctx`
