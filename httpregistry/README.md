@@ -429,7 +429,8 @@ admits a request, records the limit's name as `RequestRecord.RateLimited`
 
 `RateLimit.Store` holds the buckets. Nil keeps them in the process's memory,
 forgetting each once it has refilled; at 100,000 refilling buckets, requests
-for new buckets are rejected rather than reset an active one. A store shared
+for new buckets are rejected rather than reset an active one, with
+`Retry-After` the time until the first of them refills. A store shared
 by several workers, such as one in Postgres, implements `RateLimitStore`:
 
 ```go

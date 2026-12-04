@@ -30,12 +30,13 @@ func TestMemoryStore(t *testing.T) {
 
 	// a is empty and b holds 1 of 2: a refills in 20s, b in 10s.
 	now = now.Add(15 * time.Second)
-	s.sweep(now)
+	s.forget(now)
 	require.Len(t, s.buckets, 1)
 	require.Contains(t, s.buckets, "a")
 	now = now.Add(5 * time.Second)
-	s.sweep(now)
+	s.forget(now)
 	require.Empty(t, s.buckets)
+	require.Empty(t, s.byFull)
 }
 
 func TestMemoryStoreFull(t *testing.T) {
@@ -49,12 +50,42 @@ func TestMemoryStoreFull(t *testing.T) {
 		return retry
 	}
 	require.Zero(t, allow("a"))
+	now = now.Add(20 * time.Second)
 	require.Zero(t, allow("b"))
-	require.Equal(t, time.Minute, allow("c"), "a full store rejects new buckets rather than reset one")
-	require.Equal(t, time.Minute, allow("a"), "existing buckets keep their state")
-	now = now.Add(time.Minute)
+	require.Equal(t, 40*time.Second, allow("c"), "a full store rejects new buckets rather than reset one, until the first refills")
+	require.Equal(t, 40*time.Second, allow("a"), "existing buckets keep their state")
+	now = now.Add(40 * time.Second)
 	require.Zero(t, allow("c"), "refilled buckets are forgotten to make room")
-	require.Len(t, s.buckets, 1)
+	require.Len(t, s.buckets, 2)
+
+	// The wait is the earliest refill, not the new bucket's rate.
+	slow := func(bucket string) time.Duration {
+		retry, err := s.Allow(context.Background(), bucket, 1, 24*time.Hour, 1)
+		require.NoError(t, err)
+		return retry
+	}
+	require.Equal(t, 20*time.Second, slow("d"))
+}
+
+func TestMemoryStoreHeapFollowsRefills(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	s := newMemoryStore()
+	s.now = func() time.Time { return now }
+	for i := range 50 {
+		_, _ = s.Allow(context.Background(), string(rune('a'+i%26))+string(rune('a'+i/26)), 1+i%7, time.Minute, 1+i%3)
+		now = now.Add(time.Duration(i%5) * time.Second)
+	}
+	for range 200 {
+		now = now.Add(700 * time.Millisecond)
+		s.forget(now)
+		require.Len(t, s.byFull, len(s.buckets))
+		for i, b := range s.byFull {
+			require.Equal(t, i, b.index)
+			require.True(t, now.Before(b.full), "every remaining bucket is still refilling")
+			require.Same(t, b, s.buckets[b.key])
+		}
+	}
+	require.Empty(t, s.buckets)
 }
 
 func TestMemoryStoreConcurrent(t *testing.T) {

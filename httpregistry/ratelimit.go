@@ -325,7 +325,11 @@ type trackingWriter struct {
 }
 
 func (w *trackingWriter) WriteHeader(code int) {
-	w.wrote = true
+	// An informational response such as 103 Early Hints precedes the
+	// final one; 101 Switching Protocols ends the response.
+	if code >= 200 || code == http.StatusSwitchingProtocols {
+		w.wrote = true
+	}
 	w.ResponseWriter.WriteHeader(code)
 }
 

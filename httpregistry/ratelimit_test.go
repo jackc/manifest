@@ -214,6 +214,21 @@ func TestRateLimitRejected(t *testing.T) {
 	h = r.Handler()
 	serve(h, requestFrom("GET", "/", "192.0.2.1:1"))
 	require.Equal(t, 429, serve(h, requestFrom("GET", "/", "192.0.2.1:1")).Code, "a Rejected that writes nothing still sends 429")
+
+	cfg.RateLimit.Rejected = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Link", "</style.css>; rel=preload")
+		w.WriteHeader(http.StatusEarlyHints)
+	}
+	r = httpregistry.New(compiler, cfg)
+	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/", Metadata: metadata{Public: true}}, okHandler)
+	srv := httptest.NewServer(r.Handler())
+	defer srv.Close()
+	for _, want := range []int{200, 429} {
+		resp, err := srv.Client().Get(srv.URL)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		require.Equal(t, want, resp.StatusCode, "an informational response is not the final one")
+	}
 }
 
 type errStore struct{}
