@@ -302,6 +302,8 @@ func TestRateLimitConfigPanics(t *testing.T) {
 			`httpregistry: rate limit "a" period must be a positive whole number of seconds`},
 		{"negative burst", httpregistry.Config{RateLimit: httpregistry.RateLimitConfig{Limits: []httpregistry.RateLimit{{Name: "a", Key: "global", Limit: 1, Per: time.Second, Burst: -1}}}},
 			`httpregistry: rate limit "a" burst must not be negative`},
+		{"refill beyond Duration's range", httpregistry.Config{RateLimit: httpregistry.RateLimitConfig{Limits: []httpregistry.RateLimit{{Name: "a", Key: "global", Limit: 1, Per: 100 * 365 * 24 * time.Hour, Burst: 3}}}},
+			`httpregistry: rate limit "a" takes longer than time.Duration's range to refill its burst`},
 		{"bad fail mode", httpregistry.Config{RateLimit: httpregistry.RateLimitConfig{Limits: []httpregistry.RateLimit{{Name: "a", Key: "global", Limit: 1, Per: time.Second, OnError: "maybe"}}}},
 			`httpregistry: rate limit "a" has unknown fail mode "maybe"`},
 		{"reserved key", httpregistry.Config{RateLimit: httpregistry.RateLimitConfig{Keys: []httpregistry.RateLimitKey{{Name: "global", Key: key}}}},

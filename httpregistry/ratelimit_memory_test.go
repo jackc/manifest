@@ -30,11 +30,11 @@ func TestMemoryStore(t *testing.T) {
 
 	// a is empty and b holds 1 of 2: a refills in 20s, b in 10s.
 	now = now.Add(15 * time.Second)
-	s.forget(now)
+	s.forget(now, 10)
 	require.Len(t, s.buckets, 1)
 	require.Contains(t, s.buckets, "a")
 	now = now.Add(5 * time.Second)
-	s.forget(now)
+	s.forget(now, 10)
 	require.Empty(t, s.buckets)
 	require.Empty(t, s.byFull)
 }
@@ -77,7 +77,7 @@ func TestMemoryStoreHeapFollowsRefills(t *testing.T) {
 	}
 	for range 200 {
 		now = now.Add(700 * time.Millisecond)
-		s.forget(now)
+		s.forget(now, 1000)
 		require.Len(t, s.byFull, len(s.buckets))
 		for i, b := range s.byFull {
 			require.Equal(t, i, b.index)
@@ -104,4 +104,49 @@ func TestMemoryStoreConcurrent(t *testing.T) {
 		}
 	}
 	require.Equal(t, 10, n)
+}
+
+func TestMemoryStoreForgetsInBatches(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	s := newMemoryStore()
+	s.now = func() time.Time { return now }
+	s.max = 100
+	allow := func(bucket string) time.Duration {
+		retry, err := s.Allow(context.Background(), bucket, 1, time.Second, 1)
+		require.NoError(t, err)
+		return retry
+	}
+	for i := range 100 {
+		require.Zero(t, allow(string(rune(0x100+i))))
+	}
+	now = now.Add(time.Hour)
+	require.Zero(t, allow(string(rune(0x100))), "an existing key")
+	require.Len(t, s.buckets, 100-memoryForgetBatch, "one request forgets a bounded batch")
+	require.Zero(t, allow("new"))
+	require.Len(t, s.buckets, 100-2*memoryForgetBatch+1)
+
+	// A full store reclaims a refilled slot for a new key.
+	s = newMemoryStore()
+	s.now = func() time.Time { return now }
+	s.max = 2
+	require.Zero(t, allow("a"))
+	require.Zero(t, allow("b"))
+	require.Equal(t, time.Second, allow("c"))
+	now = now.Add(time.Second)
+	require.Zero(t, allow("c"))
+}
+
+func TestMemoryStoreClampsRefill(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	s := newMemoryStore()
+	s.now = func() time.Time { return now }
+	century := 100 * 365 * 24 * time.Hour
+	for range 3 {
+		retry, err := s.Allow(context.Background(), "x", 1, century, 3)
+		require.NoError(t, err)
+		require.Zero(t, retry)
+	}
+	retry, err := s.Allow(context.Background(), "x", 1, century, 3)
+	require.NoError(t, err)
+	require.Positive(t, retry, "an overflowing refill must not reset the bucket")
 }

@@ -180,6 +180,11 @@ func newRateLimits(c RateLimitConfig) rateLimits {
 		if l.Burst == 0 {
 			l.Burst = l.Limit
 		}
+		// An empty bucket must refill within time.Duration's range, about
+		// 292 years, so stores can compute when it is full.
+		if float64(l.Burst)*float64(l.Per)/float64(l.Limit) >= math.MaxInt64 {
+			panic(fmt.Sprintf("httpregistry: rate limit %q takes longer than time.Duration's range to refill its burst", l.Name))
+		}
 		if l.OnError == "" {
 			l.OnError = FailOpen
 		}
