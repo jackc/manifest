@@ -75,6 +75,9 @@ func writeSlog(ctx context.Context, logger *slog.Logger, rec RequestRecord) {
 			attrs = append(attrs, slog.String("error.stack_trace", fmt.Sprintf("panic: %v\n\n%s", rec.Panic, rec.Stack)))
 		}
 	}
+	if rec.RateLimited != "" {
+		attrs = append(attrs, slog.String("http.rate_limit", rec.RateLimited))
+	}
 	if rec.Err != nil {
 		attrs = append(attrs, slog.Any("error", rec.Err))
 	}

@@ -73,6 +73,7 @@ type Inventory[M any] struct {
 	RequestID   RequestIDConfig  `json:"request_id"`
 	ClientIP    ClientIPConfig   `json:"client_ip"`
 	CrossOrigin CrossOriginEntry `json:"cross_origin"`
+	RateLimit   RateLimitEntry   `json:"rate_limit"`
 	Unmatched   *UnmatchedEntry  `json:"unmatched,omitzero"` // nil: ServeMux's plain 404 and 405
 	Endpoints   []Entry[M]       `json:"endpoints"`
 }
@@ -105,12 +106,14 @@ type Config struct {
 	// CrossOrigin configures the rejection of cross-origin requests at
 	// endpoints whose RequestPolicy.CrossOrigin is CrossOriginProtect.
 	CrossOrigin CrossOriginConfig
+	// RateLimit declares the limits that RequestPolicy.RateLimits names.
+	RateLimit RateLimitConfig
 	// Request and Response are the defaults for every endpoint and the
 	// unmatched handler. Zero fields take the library's defaults: a 1 MiB
 	// request body limit, cross-origin protection, a 30-second timeout,
-	// buffered responses, Cache-Control "private, no-cache" unless the
-	// handler sets its own, and fixed API security headers (see
-	// SecurityHeaders).
+	// DefaultRateLimit, buffered responses, Cache-Control "private,
+	// no-cache" unless the handler sets its own, and fixed API security
+	// headers (see SecurityHeaders).
 	Request  RequestPolicy
 	Response ResponsePolicy
 	// ResponseBufferBytes is the most a buffered response holds before it
@@ -196,6 +199,7 @@ type Registry[M any] struct {
 	compiler Compiler[M]
 	cfg      Config
 	cross    crossOrigin
+	limits   rateLimits
 	// mux serves enabled endpoints. declared holds every pattern, disabled
 	// ones too, so a conflict panics whichever conditions are enabled.
 	mux      *http.ServeMux
@@ -216,7 +220,10 @@ func New[M any](compiler Compiler[M], cfg Config) *Registry[M] {
 	cfg.ClientIP = resolveClientIP(cfg.ClientIP)
 	cross := newCrossOrigin(cfg.CrossOrigin)
 	cfg.CrossOrigin = CrossOriginConfig{}
+	limits := newRateLimits(cfg.RateLimit)
+	cfg.RateLimit = RateLimitConfig{}
 	cfg.Request = resolveRequest(cfg.Request, defaultRequest)
+	limits.check(cfg.Request.RateLimits)
 	cfg.Response = resolveResponse(cfg.Response, defaultResponse)
 	switch {
 	case cfg.ResponseBufferBytes == 0:
@@ -230,6 +237,7 @@ func New[M any](compiler Compiler[M], cfg Config) *Registry[M] {
 		}
 		c := *u
 		c.Request = resolveRequest(c.Request, cfg.Request)
+		limits.check(c.Request.RateLimits)
 		c.Response = resolveResponse(c.Response, cfg.Response)
 		cfg.Unmatched = &c
 	}
@@ -244,6 +252,7 @@ func New[M any](compiler Compiler[M], cfg Config) *Registry[M] {
 		compiler: compiler,
 		cfg:      cfg,
 		cross:    cross,
+		limits:   limits,
 		mux:      http.NewServeMux(),
 		declared: http.NewServeMux(),
 		patterns: map[string]bool{},
@@ -281,6 +290,7 @@ func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 		spec.When = &c
 	}
 	spec.Request = resolveRequest(spec.Request, r.cfg.Request)
+	r.limits.check(spec.Request.RateLimits)
 	spec.Response = resolveResponse(spec.Response, r.cfg.Response)
 	stages, err := r.compiler(spec)
 	if err != nil {
@@ -299,7 +309,7 @@ func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 		}
 		// declared accepted the pattern alongside every other declaration,
 		// and mux holds a subset of them, so this cannot fail.
-		r.mux.Handle(pattern, r.endpoint(spec.Path, spec.Request, spec.Response, wrap(handler, stages)))
+		r.mux.Handle(pattern, r.endpoint(spec.Path, spec.Request, spec.Response, wrap(r.limits.wrap(spec.Request.RateLimits, handler), stages)))
 		r.patterns[pattern] = true
 	}
 	r.entries = append(r.entries, Entry[M]{
@@ -317,9 +327,9 @@ func (r *Registry[M]) Handler() http.Handler {
 			// A method-less "/" is less specific than every endpoint pattern,
 			// so it receives exactly the requests that would otherwise get
 			// ServeMux's 404 or 405.
-			r.mux.Handle("/", r.endpoint("", u.Request, u.Response, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			r.mux.Handle("/", r.endpoint("", u.Request, u.Response, r.limits.wrap(u.Request.RateLimits, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				u.Handle(w, req, r.allowedMethods(req))
-			})))
+			}))))
 		}
 		r.handler = r.serveRequests(wrap(r.mux, r.cfg.Stages))
 	}
@@ -395,6 +405,7 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 	for i := range entries {
 		e := &entries[i]
 		e.Stages = slices.Clone(e.Stages)
+		e.Request = e.Request.clone()
 		e.Gaps = slices.Clone(e.Gaps)
 		if e.When != nil {
 			c := *e.When
@@ -414,8 +425,8 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		return strings.Compare(a.Method, b.Method)
 	})
 	inventory := Inventory[M]{
-		SchemaVersion:       8,
-		DefaultRequest:      r.cfg.Request,
+		SchemaVersion:       9,
+		DefaultRequest:      r.cfg.Request.clone(),
 		DefaultResponse:     r.cfg.Response,
 		ResponseBufferBytes: r.cfg.ResponseBufferBytes,
 		Recovered:           "default",
@@ -423,6 +434,7 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		RequestID:           r.cfg.RequestID,
 		ClientIP:            ClientIPConfig{TrustedProxies: slices.Clone(r.cfg.ClientIP.TrustedProxies)},
 		CrossOrigin:         CrossOriginEntry{TrustedOrigins: slices.Clone(r.cross.entry.TrustedOrigins), Denied: r.cross.entry.Denied},
+		RateLimit:           RateLimitEntry{Limits: slices.Clone(r.limits.entry.Limits), Keys: slices.Clone(r.limits.entry.Keys), Rejected: r.limits.entry.Rejected},
 		Endpoints:           entries,
 	}
 	if r.cfg.Log != nil {
@@ -435,7 +447,7 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		inventory.TimedOut = "custom"
 	}
 	if u := r.cfg.Unmatched; u != nil {
-		inventory.Unmatched = &UnmatchedEntry{Name: u.Name, Stages: stageNames(r.cfg.Stages), Request: u.Request, Response: u.Response}
+		inventory.Unmatched = &UnmatchedEntry{Name: u.Name, Stages: stageNames(r.cfg.Stages), Request: u.Request.clone(), Response: u.Response}
 	}
 	return inventory
 }

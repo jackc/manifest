@@ -50,7 +50,7 @@ func TestTimeoutDeclarations(t *testing.T) {
 
 	data, err := json.Marshal(inv)
 	require.NoError(t, err)
-	require.Contains(t, string(data), `"default_request":{"max_body_bytes":1048576,"cross_origin":"protect","timeout":"30s"}`)
+	require.Contains(t, string(data), `"default_request":{"max_body_bytes":1048576,"cross_origin":"protect","rate_limits":["default"],"timeout":"30s"}`)
 	require.Contains(t, string(data), `"timeout":"250ms"`)
 	require.Contains(t, string(data), `"timeout":"none"`)
 	require.Contains(t, string(data), `"timeout":"1m0s"`)
@@ -474,6 +474,8 @@ func TestNoTimeoutEndpointOutlastsTheDefaultInGlobalStages(t *testing.T) {
 func TestRequestPolicyJSONRoundTrip(t *testing.T) {
 	for _, p := range []httpregistry.RequestPolicy{
 		{MaxBodyBytes: 8, CrossOrigin: httpregistry.CrossOriginAllow, Timeout: httpregistry.NoTimeout},
+		{RateLimits: []string{httpregistry.NoRateLimit}},
+		{RateLimits: []string{"login-ip", "login-global"}},
 		{MaxBodyBytes: httpregistry.NoBodyLimit, CrossOrigin: httpregistry.CrossOriginProtect, Timeout: 1500 * time.Millisecond},
 		{},
 	} {

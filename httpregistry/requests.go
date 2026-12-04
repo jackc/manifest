@@ -58,6 +58,9 @@ type RequestRecord struct {
 	// TimedOut is true when the handler returned after its endpoint's
 	// RequestPolicy.Timeout had passed.
 	TimedOut bool
+	// RateLimited names the rate limit that rejected the request, or is ""
+	// when none did.
+	RateLimited string
 	// Panic is the recovered value, or nil. Stack is set for every panic
 	// except http.ErrAbortHandler.
 	Panic any
@@ -70,16 +73,17 @@ type RequestRecord struct {
 type requestKey struct{}
 
 type requestState struct {
-	start    time.Time
-	conn     *http.ResponseController // the server's writer, for deadlines
-	id       string
-	clientIP netip.Addr
-	matched  string
-	policy   ResponsePolicy // the entered endpoint's, or the registry default
-	deadline time.Time      // the entered endpoint's; zero for none
-	mu       sync.Mutex
-	attrs    []slog.Attr
-	err      error
+	start       time.Time
+	conn        *http.ResponseController // the server's writer, for deadlines
+	id          string
+	clientIP    netip.Addr
+	matched     string
+	policy      ResponsePolicy // the entered endpoint's, or the registry default
+	deadline    time.Time      // the entered endpoint's; zero for none
+	rateLimited string
+	mu          sync.Mutex
+	attrs       []slog.Attr
+	err         error
 }
 
 func stateOf(ctx context.Context) *requestState {
@@ -210,6 +214,7 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 				TimedOut:          timedOut,
 				Encoding:          rw.encoding,
 				UncompressedBytes: rw.uncompressedBytes(),
+				RateLimited:       st.rateLimited,
 				Panic:             p,
 				Stack:             stack,
 				Err:               st.err,

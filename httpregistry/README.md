@@ -12,8 +12,10 @@ of Manifest and imports neither application code nor the `action` package. It ca
   per-request record. `response.go` is the response writer it installs, and
   `slog.go` is `SlogLog`, the ready-made record writer. `clientip.go`
   determines the client's address, `crossorigin.go` rejects cross-origin
-  requests, `security.go` holds the security header policy, and
-  `timeout.go` sets request deadlines.
+  requests, `security.go` holds the security header policy, `timeout.go`
+  sets request deadlines, and `ratelimit.go` meters requests against named
+  rate limits, with `ratelimit_memory.go` as the default in-memory token
+  buckets.
 - `binding.go` defines the public binding types. `Bind` assembles the endpoint;
   `operationHandler` decodes parameters, invokes the typed operation, and writes
   its response. These are the only binding functions with generic type parameters.
@@ -134,6 +136,7 @@ context and a `RequestRecord`:
 | `Streamed` | whether the response was sent before the handler returned |
 | `TimedOut` | whether the handler returned after its endpoint's timeout had passed |
 | `Encoding`, `UncompressedBytes` | the `Content-Encoding` the registry applied (`gzip` or empty), and the body size before it |
+| `RateLimited` | the name of the rate limit that rejected the request, or empty |
 | `Panic`, `Stack` | the recovered value, and its stack for every panic except `http.ErrAbortHandler` |
 | `Err` | the last error passed to `SetLogError(ctx, err)` |
 | `Attrs` | the `slog.Attr` values passed to `AddLogAttrs(ctx, …)`, in order |
@@ -258,6 +261,7 @@ the concrete values. Invalid values panic.
 | `RequestPolicy.MaxBodyBytes` | 1 MiB |
 | `RequestPolicy.CrossOrigin` | `CrossOriginProtect` |
 | `RequestPolicy.Timeout` | 30 seconds |
+| `RequestPolicy.RateLimits` | `[DefaultRateLimit]`: 1200 a minute per client IP, bursts of 300 |
 | `ResponsePolicy.Buffer` | `Buffered` |
 | `ResponsePolicy.CacheControl` | `{Mode: CacheDefault, Value: "private, no-cache"}` |
 | `ResponsePolicy.ETag` | `ETagContent` |
@@ -359,6 +363,85 @@ rejection's reason is the request's log error. The body limit applies to
 routing, so they see a request that is then rejected. The inventory reports
 the trusted origins and whether `Denied` is `default` or `custom` as
 `cross_origin`.
+
+### Rate limits
+
+App-level rate limits are for abuse and quotas: password guessing, signup
+spam, a per-user budget on an expensive endpoint. Floods belong at the
+reverse proxy. Every endpoint is metered unless it says otherwise, so an
+unmetered endpoint is a visible, deliberate choice in the inventory.
+
+`Config.RateLimit`, a `RateLimitConfig`, declares named limits once.
+Endpoints select them by name in `RequestPolicy.RateLimits`, and every
+endpoint naming a limit shares its buckets, so `/login` and `/signup` can
+share one per-IP budget:
+
+```go
+r := httpregistry.New(compiler, httpregistry.Config{
+	ClientIP: httpregistry.ClientIPConfig{TrustedProxies: caddy},
+	RateLimit: httpregistry.RateLimitConfig{
+		Keys: []httpregistry.RateLimitKey{
+			{Name: "user", Key: func(r *http.Request) string { return userID(r.Context()) }},
+		},
+		Limits: []httpregistry.RateLimit{
+			{Name: "auth-ip", Key: httpregistry.KeyClientIP, Limit: 30, Per: time.Minute},
+			{Name: "auth-global", Key: httpregistry.KeyGlobal, Limit: 300, Per: time.Minute},
+			{Name: "mcp-user", Key: "user", Limit: 60, Per: time.Minute, Burst: 10},
+		},
+	},
+})
+r.Handle(httpregistry.Spec[meta]{Method: "POST", Path: "/api/auth/login",
+	Request: httpregistry.RequestPolicy{RateLimits: []string{"auth-ip", "auth-global"}}}, login)
+r.Handle(httpregistry.Spec[meta]{Method: "GET", Path: "/healthz",
+	Request: httpregistry.RequestPolicy{RateLimits: []string{httpregistry.NoRateLimit}}}, health)
+```
+
+A `RateLimit` is a token bucket: `Limit` requests refill each `Per`, a whole
+number of seconds, and `Burst` (zero means `Limit`) is the most admitted at
+once. `Name` is 1 to 64 characters from `[a-z0-9-]`. `Key` picks the bucket:
+
+- `KeyClientIP` uses `ClientIP(ctx)`, so set `Config.ClientIP` behind a proxy;
+- `KeyGlobal` gives the limit a single bucket;
+- any other name is a `RateLimitKey` from `RateLimitConfig.Keys`, whose
+  function returns the request's bucket, such as the signed-in user's ID.
+
+A key that returns `""`, or `KeyClientIP` without an IP address, exempts the
+request from that limit.
+
+An empty `RateLimits` takes `Config.Request.RateLimits`, whose library
+default is `DefaultRateLimit` (`"default"`): 1200 requests a minute per
+client IP, with bursts of 300. Declaring a limit named `"default"` replaces
+the library's, and `Config.Request.RateLimits` can name any limits.
+`NoRateLimit` (`"none"`), alone, declares an endpoint unmetered, and the
+inventory shows it as `["none"]`. The unmatched handler is metered like an endpoint;
+without one, `ServeMux`'s 404 and 405 are not metered.
+Unknown, repeated, or invalid names panic.
+
+Limits run just before the handler, after the endpoint's stages, so a key
+can read what an authentication stage put in the context. A request the
+stages reject is not counted. The limits run in the order named, and the
+first to reject a request answers it; limits before it have already counted
+it. The registry sets `Retry-After` to the whole seconds until the bucket
+admits a request, records the limit's name as `RequestRecord.RateLimited`
+(`SlogLog` logs it as `http.rate_limit`), and calls
+`RateLimitConfig.Rejected`; the default writes a plain-text 429, and a
+`Rejected` that writes nothing sends 429.
+
+`RateLimit.Store` holds the buckets. Nil keeps them in the process's memory,
+forgetting each once it has refilled; at 100,000 refilling buckets, requests
+for new buckets are rejected rather than reset an active one. A store shared
+by several workers, such as one in Postgres, implements `RateLimitStore`:
+
+```go
+Allow(ctx context.Context, bucket string, limit int, per time.Duration, burst int) (retryAfter time.Duration, err error)
+```
+
+It uses only standard library types, so its package need not import
+`httpregistry`. `bucket` is the limit's name, then `:` and the key's value
+for keys other than `KeyGlobal`. When `Allow` fails, `OnError` decides:
+`FailOpen` (the default) admits the request and `FailClosed` answers 503;
+either way the error, prefixed with the limit's name, is the request's log
+error.
 
 ### Buffering
 
@@ -633,7 +716,10 @@ none), `recovered` and `timed_out` are `default` or `custom`, `request_id` repor
 and `cross_origin` reports `Config.CrossOrigin`'s trusted origins and whether
 `denied` is `default` or `custom`. A request policy's `timeout` is a string,
 such as `"30s"`, or `"none"` for `NoTimeout`; `RequestPolicy` decodes it
-back. The schema version is 8.
+back. `rate_limit` lists every limit endpoints may name, `DefaultRateLimit`
+included, with its key, limit, `per_seconds`, burst, `on_error`, and `store`
+(`memory` or `custom`); the names of `RateLimitConfig.Keys`; and whether
+`rejected` is `default` or `custom`. The schema version is 9.
 
 The registry establishes installed dispatch and wrapper construction. A binding
 establishes parameter mapping and its direct operation handle. Wrapper names,

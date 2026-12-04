@@ -6,14 +6,16 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 )
 
 // NoBodyLimit declares that a request body is not capped.
 const NoBodyLimit int64 = -1
 
-// RequestPolicy is what the registry enforces on a request before the
-// endpoint's stages run. A zero field takes the registry's value.
+// RequestPolicy is what the registry enforces on a request. A zero field
+// takes the registry's value. The body limit and cross-origin protection
+// apply before the endpoint's stages run, rate limits after them.
 type RequestPolicy struct {
 	// MaxBodyBytes caps the request body: a positive byte count, or
 	// NoBodyLimit. Zero takes the default.
@@ -21,6 +23,10 @@ type RequestPolicy struct {
 	// CrossOrigin decides whether unsafe cross-origin browser requests are
 	// rejected before the endpoint's stages run.
 	CrossOrigin CrossOriginMode `json:"cross_origin"`
+	// RateLimits names limits from RateLimitConfig.Limits, each counting the
+	// request in turn just before the handler runs. Empty takes the default;
+	// NoRateLimit alone declares the endpoint unmetered.
+	RateLimits []string `json:"rate_limits,omitzero"`
 	// Timeout bounds the request, counted from its arrival: a positive
 	// duration, or NoTimeout. Zero takes the default. At the deadline the
 	// request's context ends, and the response must be written within a
@@ -182,6 +188,7 @@ var defaultRequest = RequestPolicy{
 	MaxBodyBytes: defaultMaxBodyBytes,
 	CrossOrigin:  CrossOriginProtect,
 	Timeout:      defaultTimeout,
+	RateLimits:   []string{DefaultRateLimit},
 }
 
 var defaultResponse = ResponsePolicy{
@@ -215,6 +222,12 @@ func resolveRequest(p, defaults RequestPolicy) RequestPolicy {
 	case p.Timeout < 0 && p.Timeout != NoTimeout:
 		panic("httpregistry: request timeout must be positive or NoTimeout")
 	}
+	p.RateLimits = resolveRateLimits(p.RateLimits, defaults.RateLimits)
+	return p
+}
+
+func (p RequestPolicy) clone() RequestPolicy {
+	p.RateLimits = slices.Clone(p.RateLimits)
 	return p
 }
 
