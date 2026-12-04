@@ -3,7 +3,7 @@
 `mcphttp` guards an MCP Streamable HTTP endpoint as an OAuth protected resource.
 It imports neither application code nor other Manifest packages. It is neither
 an authorization server nor a token format: the application verifies tokens,
-and owns the identity they carry and the limiter that counts requests.
+and owns the identity they carry.
 
 ## Bearer middleware
 
@@ -17,9 +17,21 @@ guard := mcphttp.RequireBearer(mcphttp.Bearer{
     ResourceMetadataURL: canonicalURL + "/.well-known/oauth-protected-resource",
     Scope:               "mcp",
     Verify:              verify,
-    LimitPost:           func(ctx context.Context) time.Duration { return limiter.allow(userID(ctx)) },
 })
-stage := httpregistry.Stage{Name: "mcp-origin-bearer-and-post-rate-limit", Wrap: guard}
+stage := httpregistry.Stage{Name: "mcp-origin-and-bearer", Wrap: guard}
+```
+
+This package does not count requests. Meter the endpoint with an
+`httpregistry` rate limit: registry limits run after the endpoint's stages,
+so a `RateLimitKey` can read the identity `Verify` put in the context, and no
+header or token rotation resets the allowance:
+
+```go
+httpregistry.RateLimitConfig{
+    Keys:   []httpregistry.RateLimitKey{{Name: "user", Key: func(r *http.Request) string { return userID(r.Context()) }}},
+    Limits: []httpregistry.RateLimit{{Name: "mcp-user", Key: "user", Limit: 60, Per: time.Minute, Burst: 10}},
+}
+// POST /mcp declares Request: httpregistry.RequestPolicy{RateLimits: []string{"mcp-user"}}.
 ```
 
 Each request passes these checks in order; the first failure answers it:
@@ -38,14 +50,7 @@ Each request passes these checks in order; the first failure answers it:
    `error="invalid_token"` and `error_description` to the challenge, and the
    description to the body. An error matching `ErrInsufficientScope` instead
    receives 403 with `insufficient_scope` as both codes.
-3. **Rate limit.** `LimitPost` is called with the verified context for every
-   authenticated POST, which includes every JSON-RPC call; other methods are
-   not counted. A positive delay refuses the request with 429, `Retry-After`
-   in whole seconds (rounded up, at least 1), and the body
-   `{"error":"rate_limit_exceeded","error_description":"too many requests; retry later"}`.
-   The limiter keys on the verified identity, so no header or token rotation
-   resets the allowance.
-4. **Options.** `NoStore` sets `Cache-Control: no-store`. It does not apply to
+3. **Options.** `NoStore` sets `Cache-Control: no-store`. It does not apply to
    refusals. The request body limit is the endpoint's own
    (`httpregistry.RequestPolicy.MaxBodyBytes`), applied before this
    middleware runs.
@@ -65,9 +70,8 @@ or any error wrapping `ErrInsufficientScope`.
 Invalid configuration panics at construction: an `Origin` that is not a
 lowercase `http` or `https` origin as browsers serialize it (no path, trailing
 slash, query, fragment, credentials, or default port), a
-`ResourceMetadataURL` that is not an absolute `http` or `https` URL, a nil
-`Verify` or `LimitPost`. An endpoint without a
-request limit must say so with a `LimitPost` that returns zero.
+`ResourceMetadataURL` that is not an absolute `http` or `https` URL, or a nil
+`Verify`.
 `InsufficientScope(nil)` also panics.
 
 ## Handler options
@@ -88,13 +92,13 @@ for the stream, or `httpregistry.NoTimeout`.
 The HTTP inventory sees the application's stage name, not this
 configuration; the name should state what the stage enforces. This package does
 not discover or validate client metadata, issue or introspect tokens, serve
-the protected resource metadata, or limit requests to other endpoints. An
+the protected resource metadata, or count requests. An
 OAuth authorization server package can supply `Verify` without either package
 importing the other.
 
 The tests cover the Origin check across methods, each challenge and its
 escaping, the scope error marker, the verified context, the nil-context wiring
-bug, which requests are counted and their `Retry-After`, the `NoStore` option and its
+bug, the `NoStore` option and its
 absence, every construction panic, and the handler options behind a loopback
 proxy with the SDK's server. An architecture check rejects imports of other
 Manifest packages that have no approved exception.

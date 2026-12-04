@@ -9,12 +9,9 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
-	"time"
 )
 
 // ErrInsufficientScope identifies a valid token that lacks the endpoint's
@@ -36,8 +33,8 @@ func (e insufficientScopeError) Error() string        { return e.err.Error() }
 func (e insufficientScopeError) Unwrap() error        { return e.err }
 func (e insufficientScopeError) Is(target error) bool { return target == ErrInsufficientScope }
 
-// Bearer configures RequireBearer. Origin, ResourceMetadataURL, Verify, and
-// LimitPost are required; the other fields are optional.
+// Bearer configures RequireBearer. Origin, ResourceMetadataURL, and Verify are
+// required; the other fields are optional.
 type Bearer struct {
 	// Origin is the endpoint's public origin, such as https://example.com.
 	// A request with an Origin header must send exactly this value.
@@ -52,10 +49,6 @@ type Bearer struct {
 	// error_description, so it must be safe to disclose. An error matching
 	// ErrInsufficientScope receives 403; any other error receives 401.
 	Verify func(ctx context.Context, token string) (context.Context, error)
-	// LimitPost is called for every authenticated POST with Verify's context.
-	// It returns zero to admit the request, otherwise the delay before the
-	// client may retry. Other methods are not counted.
-	LimitPost func(ctx context.Context) (retryAfter time.Duration)
 	// NoStore sets Cache-Control: no-store on authenticated responses.
 	NoStore bool
 }
@@ -72,9 +65,6 @@ func RequireBearer(b Bearer) func(http.Handler) http.Handler {
 	}
 	if b.Verify == nil {
 		panic("mcphttp: Verify is required")
-	}
-	if b.LimitPost == nil {
-		panic("mcphttp: LimitPost is required")
 	}
 	challenge := fmt.Sprintf(`Bearer resource_metadata=%q`, b.ResourceMetadataURL)
 	if b.Scope != "" {
@@ -109,16 +99,6 @@ func RequireBearer(b Bearer) func(http.Handler) http.Handler {
 				// the endpoint without the verified identity.
 				writeJSON(w, http.StatusInternalServerError, errorBody{Error: "internal error"})
 				return
-			}
-			// Count every authenticated POST, including legacy calls whose
-			// method is only in the body. No header or token rotation can
-			// bypass the allowance LimitPost keys on the verified identity.
-			if r.Method == http.MethodPost {
-				if retry := b.LimitPost(ctx); retry > 0 {
-					w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(retry.Seconds())))))
-					writeJSON(w, http.StatusTooManyRequests, errorBody{Error: "rate_limit_exceeded", Description: "too many requests; retry later"})
-					return
-				}
 			}
 			if b.NoStore {
 				w.Header().Set("Cache-Control", "no-store")

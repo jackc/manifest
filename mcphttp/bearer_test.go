@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jackc/manifest/mcphttp"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -27,11 +26,11 @@ type userKey struct{}
 
 var errBadToken = errors.New("invalid or expired access token")
 
-// verify accepts "good" and "limited" as users of those names, and "narrow"
+// verify accepts "good" as a user of that name, and "narrow"
 // as a valid token lacking the scope.
 func verify(ctx context.Context, token string) (context.Context, error) {
 	switch token {
-	case "good", "limited":
+	case "good":
 		return context.WithValue(ctx, userKey{}, token), nil
 	case "narrow":
 		return nil, mcphttp.InsufficientScope(errors.New("access token requires the mcp scope"))
@@ -39,20 +38,8 @@ func verify(ctx context.Context, token string) (context.Context, error) {
 	return nil, errBadToken
 }
 
-// limiter refuses "limited" and records whom it counted.
-type limiter struct{ counted []string }
-
-func (l *limiter) limitPost(ctx context.Context) time.Duration {
-	user := ctx.Value(userKey{}).(string)
-	l.counted = append(l.counted, user)
-	if user == "limited" {
-		return 1500 * time.Millisecond
-	}
-	return 0
-}
-
-func config(l *limiter) mcphttp.Bearer {
-	return mcphttp.Bearer{Origin: origin, ResourceMetadataURL: metadata, Scope: "mcp", Verify: verify, LimitPost: l.limitPost}
+func config() mcphttp.Bearer {
+	return mcphttp.Bearer{Origin: origin, ResourceMetadataURL: metadata, Scope: "mcp", Verify: verify}
 }
 
 // echoUser reports the verified user and the request body it could read.
@@ -78,7 +65,7 @@ func serve(h http.Handler, method, authorization string, headers http.Header, bo
 }
 
 func TestOriginIsCheckedBeforeCredentials(t *testing.T) {
-	h := mcphttp.RequireBearer(config(&limiter{}))(echoUser)
+	h := mcphttp.RequireBearer(config())(echoUser)
 	for _, tc := range []struct {
 		name    string
 		origins []string
@@ -114,7 +101,7 @@ func TestOriginIsCheckedBeforeCredentials(t *testing.T) {
 }
 
 func TestChallenges(t *testing.T) {
-	h := mcphttp.RequireBearer(config(&limiter{}))(echoUser)
+	h := mcphttp.RequireBearer(config())(echoUser)
 	for _, tc := range []struct {
 		name, authorization string
 		status              int
@@ -147,7 +134,7 @@ func TestChallenges(t *testing.T) {
 
 func TestChallengeDescriptions(t *testing.T) {
 	var got []string
-	cfg := config(&limiter{})
+	cfg := config()
 	cfg.Scope = ""
 	cfg.Verify = func(_ context.Context, token string) (context.Context, error) {
 		got = append(got, token)
@@ -197,7 +184,7 @@ func TestInsufficientScopeKeepsTheError(t *testing.T) {
 
 func TestVerifiedContextReachesTheEndpoint(t *testing.T) {
 	type requestKey struct{}
-	cfg := config(&limiter{})
+	cfg := config()
 	cfg.Verify = func(ctx context.Context, token string) (context.Context, error) {
 		// Verify runs with the request's context.
 		require.Equal(t, "request", ctx.Value(requestKey{}))
@@ -214,7 +201,7 @@ func TestVerifiedContextReachesTheEndpoint(t *testing.T) {
 }
 
 func TestNilVerifiedContextIsAnInternalError(t *testing.T) {
-	cfg := config(&limiter{})
+	cfg := config()
 	cfg.Verify = func(context.Context, string) (context.Context, error) { return nil, nil }
 	called := false
 	h := mcphttp.RequireBearer(cfg)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
@@ -224,39 +211,9 @@ func TestNilVerifiedContextIsAnInternalError(t *testing.T) {
 	require.False(t, called)
 }
 
-func TestAuthenticatedPostsAreRateLimited(t *testing.T) {
-	l := &limiter{}
-	h := mcphttp.RequireBearer(config(l))(echoUser)
-
-	require.Equal(t, http.StatusOK, serve(h, "POST", "Bearer good", nil, "").Code)
-	// Other methods and unauthenticated requests are not counted.
-	require.Equal(t, http.StatusOK, serve(h, "GET", "Bearer limited", nil, "").Code)
-	require.Equal(t, http.StatusOK, serve(h, "DELETE", "Bearer limited", nil, "").Code)
-	require.Equal(t, http.StatusUnauthorized, serve(h, "POST", "Bearer bad", nil, "").Code)
-	require.Equal(t, http.StatusForbidden, serve(h, "POST", "Bearer limited", http.Header{"Origin": {"https://evil.example"}}, "").Code)
-
-	w := serve(h, "POST", "Bearer limited", nil, "")
-	require.Equal(t, http.StatusTooManyRequests, w.Code)
-	require.Equal(t, "2", w.Header().Get("Retry-After"))
-	require.Equal(t, "application/json", w.Header().Get("Content-Type"))
-	require.Equal(t, `{"error":"rate_limit_exceeded","error_description":"too many requests; retry later"}`+"\n", w.Body.String())
-	require.Equal(t, []string{"good", "limited"}, l.counted)
-
-	for retry, header := range map[time.Duration]string{time.Nanosecond: "1", time.Second: "1", time.Minute + 1: "61"} {
-		cfg := config(&limiter{})
-		cfg.LimitPost = func(context.Context) time.Duration { return retry }
-		w := serve(mcphttp.RequireBearer(cfg)(echoUser), "POST", "Bearer good", nil, "")
-		require.Equal(t, http.StatusTooManyRequests, w.Code)
-		require.Equal(t, header, w.Header().Get("Retry-After"), retry)
-	}
-	cfg := config(&limiter{})
-	cfg.LimitPost = func(context.Context) time.Duration { return -time.Second }
-	require.Equal(t, http.StatusOK, serve(mcphttp.RequireBearer(cfg)(echoUser), "POST", "Bearer good", nil, "").Code)
-}
-
 func TestOptionalNoStore(t *testing.T) {
-	plain := mcphttp.RequireBearer(config(&limiter{}))(echoUser)
-	cfg := config(&limiter{})
+	plain := mcphttp.RequireBearer(config())(echoUser)
+	cfg := config()
 	cfg.NoStore = true
 	guarded := mcphttp.RequireBearer(cfg)(echoUser)
 
@@ -304,10 +261,9 @@ func TestInvalidConfigurationPanics(t *testing.T) {
 		{"metadata URL with other scheme", func(b *mcphttp.Bearer) { b.ResourceMetadataURL = "ftp://example.com/x" }, "resource metadata"},
 		{"unparsable metadata URL", func(b *mcphttp.Bearer) { b.ResourceMetadataURL = "https://example.com/%zz" }, "resource metadata"},
 		{"no Verify", func(b *mcphttp.Bearer) { b.Verify = nil }, "mcphttp: Verify is required"},
-		{"no LimitPost", func(b *mcphttp.Bearer) { b.LimitPost = nil }, "mcphttp: LimitPost is required"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := config(&limiter{})
+			cfg := config()
 			tc.modify(&cfg)
 			defer func() {
 				p := recover()
@@ -318,7 +274,7 @@ func TestInvalidConfigurationPanics(t *testing.T) {
 		})
 	}
 	for _, valid := range []string{"http://localhost:8080", "http://127.0.0.1:3000", "http://[::1]:3000", "https://example.com:8443"} {
-		cfg := config(&limiter{})
+		cfg := config()
 		cfg.Origin = valid
 		require.NotPanics(t, func() { mcphttp.RequireBearer(cfg) }, valid)
 	}
@@ -343,7 +299,7 @@ func TestGuardedHandlerServesBehindALoopbackProxy(t *testing.T) {
 		}{ctx.Value(userKey{}).(string)}, nil
 	})
 	guarded := func(opts *mcp.StreamableHTTPOptions) http.Handler {
-		return mcphttp.RequireBearer(config(&limiter{}))(
+		return mcphttp.RequireBearer(config())(
 			mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, opts))
 	}
 	call := func(h http.Handler) *httptest.ResponseRecorder {
