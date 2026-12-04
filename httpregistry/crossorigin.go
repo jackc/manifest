@@ -1,7 +1,9 @@
 package httpregistry
 
 import (
+	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 )
 
@@ -26,7 +28,7 @@ const (
 type CrossOriginConfig struct {
 	// TrustedOrigins are origins, such as "https://app.example.com", whose
 	// requests are accepted although they are cross-origin. Each must be a
-	// scheme and host, with an optional port.
+	// scheme and host, with an optional port and no user information.
 	TrustedOrigins []string
 	// Denied writes the response to a rejected request. Nil writes a
 	// plain-text 403. The rejection's reason is the request's log error.
@@ -60,6 +62,11 @@ func newCrossOrigin(c CrossOriginConfig) crossOrigin {
 	for _, o := range c.TrustedOrigins {
 		if err := co.protection.AddTrustedOrigin(o); err != nil {
 			panic("httpregistry: " + err.Error())
+		}
+		// AddTrustedOrigin accepts user information, but a browser's Origin
+		// never carries it, so such an origin would never match.
+		if u, err := url.Parse(o); err != nil || u.User != nil {
+			panic(fmt.Sprintf("httpregistry: trusted origin %q has user information", o))
 		}
 	}
 	if co.denied == nil {

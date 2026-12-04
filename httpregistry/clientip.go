@@ -2,6 +2,7 @@ package httpregistry
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -22,13 +23,23 @@ type ClientIPConfig struct {
 }
 
 // resolveClientIP validates c and returns a copy with masked prefixes.
+// Addresses are compared unmapped, so an IPv4-mapped prefix becomes the IPv4
+// prefix it covers, and an IPv6 prefix that covers the mapped range and more
+// is rejected, since it would not match the IPv4 peers it appears to.
 func resolveClientIP(c ClientIPConfig) ClientIPConfig {
 	proxies := make([]netip.Prefix, 0, len(c.TrustedProxies))
 	for _, p := range c.TrustedProxies {
 		if !p.IsValid() {
 			panic("httpregistry: invalid trusted proxy prefix")
 		}
-		proxies = append(proxies, p.Masked())
+		p = p.Masked()
+		switch {
+		case p.Addr().Is4In6() && p.Bits() >= 96:
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		case p.Addr().Is6() && p.Contains(mappedIPv4):
+			panic(fmt.Sprintf("httpregistry: trusted proxy prefix %s covers IPv4-mapped addresses; list IPv4 proxies as IPv4 prefixes", p))
+		}
+		proxies = append(proxies, p)
 	}
 	return ClientIPConfig{TrustedProxies: proxies}
 }
@@ -43,6 +54,9 @@ func ClientIP(ctx context.Context) netip.Addr {
 	}
 	return netip.Addr{}
 }
+
+// mappedIPv4 is the first IPv4-mapped IPv6 address, ::ffff:0.0.0.0.
+var mappedIPv4 = netip.AddrFrom16([16]byte{10: 0xff, 11: 0xff})
 
 func (c ClientIPConfig) trusts(ip netip.Addr) bool {
 	return slices.ContainsFunc(c.TrustedProxies, func(p netip.Prefix) bool { return p.Contains(ip) })
@@ -65,10 +79,13 @@ func (c ClientIPConfig) clientIP(r *http.Request) netip.Addr {
 		return client
 	}
 	forwarded := r.Header.Values("X-Forwarded-For")
+	// Entries are read one at a time from the right, so the client-written
+	// entries left of the answer are never parsed.
 	for i := len(forwarded) - 1; i >= 0; i-- {
-		hops := strings.Split(forwarded[i], ",")
-		for j := len(hops) - 1; j >= 0; j-- {
-			ip, ok := parseIP(strings.TrimSpace(hops[j]))
+		line := forwarded[i]
+		for {
+			comma := strings.LastIndexByte(line, ',')
+			ip, ok := parseIP(strings.TrimSpace(line[comma+1:]))
 			if !ok {
 				return client
 			}
@@ -76,6 +93,10 @@ func (c ClientIPConfig) clientIP(r *http.Request) netip.Addr {
 			if !c.trusts(ip) {
 				return ip
 			}
+			if comma < 0 {
+				break
+			}
+			line = line[:comma]
 		}
 	}
 	return client

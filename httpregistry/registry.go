@@ -334,7 +334,7 @@ func MatchedPath(r *http.Request) string {
 // endpoint applies the registry's request handling for a matched route
 // around next, the endpoint's stages and handler.
 func (r *Registry[M]) endpoint(path string, req RequestPolicy, resp ResponsePolicy, next http.Handler) http.Handler {
-	return enter(path, resp, r.cross.wrap(req.CrossOrigin, limitBody(req.MaxBodyBytes, next)))
+	return enter(path, resp, limitBody(req.MaxBodyBytes, r.cross.wrap(req.CrossOrigin, next)))
 }
 
 // enter records the endpoint's route and response policy before its stages

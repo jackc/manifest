@@ -209,7 +209,10 @@ takes the first address outside them as the client. Addresses to its left
 were written by the client and are ignored. An entry that is not an address,
 optionally with a port, ends the search, as does the end of the header; the
 client is then the last trusted address read. IPv4-mapped IPv6 addresses are
-unmapped and zones dropped. `ClientIP(ctx)` and `RequestRecord.ClientIP` are
+unmapped and zones dropped. An IPv4-mapped trusted prefix, such as
+`::ffff:10.0.0.0/104`, is taken as the IPv4 prefix it covers, and an IPv6
+prefix that covers the mapped range and more, such as `::/0`, panics.
+`ClientIP(ctx)` and `RequestRecord.ClientIP` are
 the zero `netip.Addr` when the peer is not an IP address, such as on a Unix
 socket. Only `X-Forwarded-For` is read; `Forwarded` and `X-Real-IP` are not.
 
@@ -288,9 +291,10 @@ cookies; the inventory lists every such endpoint.
 `Config.CrossOrigin`, a `CrossOriginConfig`, applies to every protected
 endpoint. `TrustedOrigins` lists origins, such as
 `https://admin.example.com`, whose requests are accepted although
-cross-origin; an invalid origin panics. `Denied` writes the response to a
+cross-origin; an invalid origin, or one with user information, panics. `Denied` writes the response to a
 rejected request; the default is a plain-text 403. Either way the
-rejection's reason is the request's log error. Global stages run before
+rejection's reason is the request's log error. The body limit applies to
+`Denied` too. Global stages run before
 routing, so they see a request that is then rejected. The inventory reports
 the trusted origins and whether `Denied` is `default` or `custom` as
 `cross_origin`.
@@ -500,8 +504,10 @@ resolved `request` and `response` policies. When an unmatched handler is set,
 `unmatched` gives its name, stages, and policies. At the top level,
 `default_request`, `default_response`, and `response_buffer_bytes` report the
 resolved defaults, `request_log` names `Config.Log` (absent when there is
-none), `recovered` is `default` or `custom`, and `request_id` reports
-`Config.RequestID`. The schema version is 5.
+none), `recovered` is `default` or `custom`, `request_id` reports
+`Config.RequestID`, `client_ip` reports `Config.ClientIP`'s trusted proxies,
+and `cross_origin` reports `Config.CrossOrigin`'s trusted origins and whether
+`denied` is `default` or `custom`. The schema version is 6.
 
 The registry establishes installed dispatch and wrapper construction. A binding
 establishes parameter mapping and its direct operation handle. Wrapper names,

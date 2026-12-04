@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/jackc/manifest/httpregistry"
@@ -104,6 +105,30 @@ func TestCrossOriginConfig(t *testing.T) {
 	require.Panics(t, func() {
 		httpregistry.New(compiler, httpregistry.Config{CrossOrigin: httpregistry.CrossOriginConfig{TrustedOrigins: []string{"https://admin.example/path"}}})
 	})
+	for _, o := range []string{"https://user@admin.example", "https://user:pw@admin.example"} {
+		require.PanicsWithValue(t, `httpregistry: trusted origin "`+o+`" has user information`, func() {
+			httpregistry.New(compiler, httpregistry.Config{CrossOrigin: httpregistry.CrossOriginConfig{TrustedOrigins: []string{o}}})
+		})
+	}
+}
+
+func TestCrossOriginDeniedIsBodyLimited(t *testing.T) {
+	r := httpregistry.New(compiler, httpregistry.Config{CrossOrigin: httpregistry.CrossOriginConfig{
+		Denied: func(w http.ResponseWriter, req *http.Request) {
+			if _, err := io.ReadAll(req.Body); err != nil {
+				w.WriteHeader(413)
+				return
+			}
+			w.WriteHeader(403)
+		},
+	}})
+	r.Handle(httpregistry.Spec[metadata]{Method: "POST", Path: "/", Metadata: metadata{Public: true}, Request: httpregistry.RequestPolicy{MaxBodyBytes: 4}}, httpregistry.Custom(http.NotFoundHandler()))
+	h := r.Handler()
+	for body, want := range map[string]int{"1234": 403, "12345": 413} {
+		req := httptest.NewRequest("POST", "/", strings.NewReader(body))
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		require.Equal(t, want, serve(h, req).Code, body)
+	}
 }
 
 func TestCrossOriginDefaults(t *testing.T) {
