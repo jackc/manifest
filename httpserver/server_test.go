@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -235,26 +236,40 @@ func TestServeFailureClosesAcceptedConnections(t *testing.T) {
 	require.Error(t, err)
 }
 
-// closeErrListener fails to close.
-type closeErrListener struct{ net.Listener }
+// closeErrListener fails to close with err.
+type closeErrListener struct {
+	net.Listener
+	err error
+}
 
 func (l closeErrListener) Close() error {
 	l.Listener.Close()
-	return errors.New("close failed")
+	return l.err
 }
 
+// A listener that fails to close after requests drained is reported as
+// such, even when its error wraps a context error.
 func TestListenerCloseError(t *testing.T) {
-	inner, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	r := start(t, ok, httpserver.Config{IgnoreSignals: true, Listener: closeErrListener{inner}})
-	resp, err := http.Get(r.url("/")) // Serve is running
-	require.NoError(t, err)
-	resp.Body.Close()
+	for _, closeErr := range []error{
+		errors.New("close failed"),
+		fmt.Errorf("close failed: %w", context.Canceled),
+		fmt.Errorf("close failed: %w", context.DeadlineExceeded),
+	} {
+		t.Run(closeErr.Error(), func(t *testing.T) {
+			inner, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			r := start(t, ok, httpserver.Config{IgnoreSignals: true, Listener: closeErrListener{inner, closeErr}})
+			resp, err := http.Get(r.url("/")) // Serve is running
+			require.NoError(t, err)
+			resp.Body.Close()
 
-	r.cancel()
-	err = r.wait(t)
-	require.ErrorContains(t, err, "httpserver: close listener: close failed")
-	require.NotErrorIs(t, err, httpserver.ErrShutdownIncomplete)
+			r.cancel()
+			err = r.wait(t)
+			require.ErrorIs(t, err, closeErr)
+			require.ErrorContains(t, err, "httpserver: close listener: close failed")
+			require.NotErrorIs(t, err, httpserver.ErrShutdownIncomplete)
+		})
+	}
 }
 
 func TestShutdownDrainsInFlightRequests(t *testing.T) {
