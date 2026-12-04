@@ -37,30 +37,36 @@ func securityHeaders(t *testing.T, h http.Header) map[string]string {
 	return got
 }
 
-func TestSecurityHeadersDefault(t *testing.T) {
+func TestSecurityHeadersModes(t *testing.T) {
 	ok := func(rw http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(rw, "hello") }
 	w := serve(registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, ok), httptest.NewRequest("GET", "/", nil))
 	require.Equal(t, apiHeaders, securityHeaders(t, w.Header()))
 
-	// A handler replaces one header; the others are still set.
-	consent := func(rw http.ResponseWriter, r *http.Request) {
-		rw.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+	sets := func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Security-Policy", "default-src 'self'")
 		rw.Header().Set("X-Frame-Options", "DENY")
+		rw.Header()["referrer-policy"] = []string{"unsafe-url"}
 	}
-	w = serve(registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, consent), httptest.NewRequest("GET", "/", nil))
+	// Fixed: the response carries exactly the declared headers, whatever
+	// the handler set and in whatever case.
+	w = serve(registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, sets), httptest.NewRequest("GET", "/", nil))
+	require.Equal(t, apiHeaders, securityHeaders(t, w.Header()))
+	require.NotContains(t, w.Header(), "referrer-policy")
+
+	// Handler: the registry adds and removes nothing.
+	handler := httpregistry.ResponsePolicy{SecurityHeaders: httpregistry.SecurityHeaders{Mode: httpregistry.SecurityHandler}}
+	w = serve(registryWith(httpregistry.Config{}, handler, sets), httptest.NewRequest("GET", "/", nil))
 	require.Equal(t, map[string]string{
-		"X-Content-Type-Options":       "nosniff",
-		"Content-Security-Policy":      "default-src 'self'; frame-ancestors 'none'",
-		"Referrer-Policy":              "no-referrer",
-		"Cross-Origin-Resource-Policy": "same-origin",
-		"X-Frame-Options":              "DENY",
+		"Content-Security-Policy": "default-src 'self'",
+		"X-Frame-Options":         "DENY",
 	}, securityHeaders(t, w.Header()))
+	require.Equal(t, []string{"unsafe-url"}, w.Header()["referrer-policy"])
 }
 
 func TestSecurityHeadersPolicy(t *testing.T) {
 	silent := func(http.ResponseWriter, *http.Request) {}
 	all := httpregistry.SecurityHeaders{
-		Mode:                      httpregistry.SecurityDefault,
+		Mode:                      httpregistry.SecurityFixed,
 		ContentTypeOptions:        "nosniff",
 		ContentSecurityPolicy:     "default-src 'self'",
 		ReferrerPolicy:            "no-referrer, strict-origin-when-cross-origin",
@@ -70,8 +76,8 @@ func TestSecurityHeadersPolicy(t *testing.T) {
 		PermissionsPolicy:         "camera=(), microphone=()",
 		StrictTransportSecurity:   "max-age=63072000; includeSubDomains",
 	}
-	only := httpregistry.SecurityHeaders{Mode: httpregistry.SecurityDefault, ContentTypeOptions: "nosniff"}
-	off := httpregistry.SecurityHeaders{Mode: httpregistry.SecurityOff}
+	only := httpregistry.SecurityHeaders{Mode: httpregistry.SecurityFixed, ContentTypeOptions: "nosniff"}
+	off := httpregistry.SecurityHeaders{Mode: httpregistry.SecurityHandler}
 	for _, tc := range []struct {
 		name     string
 		registry httpregistry.SecurityHeaders
@@ -91,9 +97,9 @@ func TestSecurityHeadersPolicy(t *testing.T) {
 		}},
 		{"endpoint taken whole", httpregistry.SecurityHeaders{}, only, map[string]string{"X-Content-Type-Options": "nosniff"}},
 		{"registry inherited", only, httpregistry.SecurityHeaders{}, map[string]string{"X-Content-Type-Options": "nosniff"}},
-		{"endpoint off", httpregistry.SecurityHeaders{}, off, map[string]string{}},
-		{"registry off", off, httpregistry.SecurityHeaders{}, map[string]string{}},
-		{"endpoint on where registry off", off, only, map[string]string{"X-Content-Type-Options": "nosniff"}},
+		{"endpoint handler", httpregistry.SecurityHeaders{}, off, map[string]string{}},
+		{"registry handler", off, httpregistry.SecurityHeaders{}, map[string]string{}},
+		{"endpoint fixed where registry handler", off, only, map[string]string{"X-Content-Type-Options": "nosniff"}},
 	} {
 		cfg := httpregistry.Config{Response: httpregistry.ResponsePolicy{SecurityHeaders: tc.registry}}
 		h := registryWith(cfg, httpregistry.ResponsePolicy{SecurityHeaders: tc.endpoint}, silent)
@@ -109,7 +115,7 @@ func TestSecurityHeadersEveryResponse(t *testing.T) {
 		_, _ = io.WriteString(rw, "hello")
 	})))
 	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/panics", Metadata: metadata{Public: true}}, httpregistry.Custom(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		// Dropped with the rest of the handler's headers.
+		// Replaced, as it would be without the panic.
 		rw.Header().Set("Content-Security-Policy", "default-src *")
 		panic("boom")
 	})))
@@ -145,7 +151,7 @@ func TestSecurityHeadersEveryResponse(t *testing.T) {
 }
 
 func TestSecurityHeadersUnmatched(t *testing.T) {
-	only := httpregistry.SecurityHeaders{Mode: httpregistry.SecurityDefault, ContentTypeOptions: "nosniff"}
+	only := httpregistry.SecurityHeaders{Mode: httpregistry.SecurityFixed, ContentTypeOptions: "nosniff"}
 	r := httpregistry.New(compiler, httpregistry.Config{Unmatched: &httpregistry.Unmatched{
 		Name:     "not-found",
 		Handle:   func(w http.ResponseWriter, r *http.Request, allowed []string) { http.NotFound(w, r) },
@@ -158,17 +164,17 @@ func TestSecurityHeadersUnmatched(t *testing.T) {
 
 func TestSecurityHeadersInventory(t *testing.T) {
 	r := httpregistry.New(compiler, httpregistry.Config{})
-	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/off", Metadata: metadata{Public: true}, Response: httpregistry.ResponsePolicy{
-		SecurityHeaders: httpregistry.SecurityHeaders{Mode: httpregistry.SecurityOff},
+	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/handler", Metadata: metadata{Public: true}, Response: httpregistry.ResponsePolicy{
+		SecurityHeaders: httpregistry.SecurityHeaders{Mode: httpregistry.SecurityHandler},
 	}}, httpregistry.Custom(http.NotFoundHandler()))
 	inv := r.Inventory()
 	require.Equal(t, httpregistry.DefaultSecurityHeaders(), inv.DefaultResponse.SecurityHeaders)
 	data, err := json.Marshal(inv)
 	require.NoError(t, err)
-	require.Contains(t, string(data), `"security_headers":{"mode":"default","x_content_type_options":"nosniff",`+
+	require.Contains(t, string(data), `"security_headers":{"mode":"fixed","x_content_type_options":"nosniff",`+
 		`"content_security_policy":"default-src 'none'; frame-ancestors 'none'","referrer_policy":"no-referrer",`+
 		`"cross_origin_resource_policy":"same-origin"}`)
-	require.Contains(t, string(data), `"security_headers":{"mode":"off"}`)
+	require.Contains(t, string(data), `"security_headers":{"mode":"handler"}`)
 
 	// DefaultSecurityHeaders returns a copy.
 	s := httpregistry.DefaultSecurityHeaders()
@@ -178,14 +184,14 @@ func TestSecurityHeadersInventory(t *testing.T) {
 
 func TestSecurityHeadersValidation(t *testing.T) {
 	on := func(s httpregistry.SecurityHeaders) httpregistry.SecurityHeaders {
-		s.Mode = httpregistry.SecurityDefault
+		s.Mode = httpregistry.SecurityFixed
 		return s
 	}
 	for s, msg := range map[httpregistry.SecurityHeaders]string{
 		{ContentTypeOptions: "nosniff"}:                                                "httpregistry: security headers require a mode",
 		{Mode: "sometimes", ContentTypeOptions: "nosniff"}:                             `httpregistry: unknown security mode "sometimes"`,
-		{Mode: httpregistry.SecurityDefault}:                                           "httpregistry: security mode default requires a header",
-		{Mode: httpregistry.SecurityOff, FrameOptions: "DENY"}:                         "httpregistry: security mode off takes no headers",
+		{Mode: httpregistry.SecurityFixed}:                                             "httpregistry: security mode fixed requires a header",
+		{Mode: httpregistry.SecurityHandler, FrameOptions: "DENY"}:                     "httpregistry: security mode handler takes no headers",
 		on(httpregistry.SecurityHeaders{ContentTypeOptions: "sniff"}):                  `httpregistry: invalid X-Content-Type-Options value "sniff"`,
 		on(httpregistry.SecurityHeaders{ContentSecurityPolicy: "default-src\r\nX: y"}): `httpregistry: invalid Content-Security-Policy value "default-src\r\nX: y"`,
 		on(httpregistry.SecurityHeaders{ContentSecurityPolicy: " default-src 'none'"}): `httpregistry: invalid Content-Security-Policy value " default-src 'none'"`,

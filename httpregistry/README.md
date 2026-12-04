@@ -257,7 +257,7 @@ the concrete values. Invalid values panic.
 | `ResponsePolicy.CacheControl` | `{Mode: CacheDefault, Value: "private, no-cache"}` |
 | `ResponsePolicy.ETag` | `ETagContent` |
 | `ResponsePolicy.Compress` | `{Mode: CompressGzip, Level: 6}` |
-| `ResponsePolicy.SecurityHeaders` | `DefaultSecurityHeaders()`: `nosniff`, a CSP that allows nothing, `no-referrer`, and `same-origin` resources |
+| `ResponsePolicy.SecurityHeaders` | `DefaultSecurityHeaders()`: fixed `nosniff`, a CSP that allows nothing, `no-referrer`, and `same-origin` resources |
 | `Config.ResponseBufferBytes` | 1 MiB |
 
 Responses a `ServeMux` 404 or 405 produces, and anything sent before routing,
@@ -425,13 +425,20 @@ every endpoint's effective headers by name:
 "Any header value" is visible ASCII, spaces, and tabs, without leading or
 trailing whitespace. An invalid value panics, quoting it.
 
-With `Mode: SecurityDefault`, each non-empty field is set when the response
-is sent, unless the handler set a header of that name; an empty field sends
-nothing. A handler therefore replaces one header and keeps the rest: an
-HTML page, such as an OAuth consent page, sets its own
-`Content-Security-Policy` and still gets `nosniff`. A recovered panic's
-response drops the handler's headers, so it gets the policy's.
-`SecurityOff` sets nothing and takes no fields.
+There is no mode in which the registry fills in only the headers the handler
+left unset, so the inventory always says who decides each endpoint's
+headers:
+
+- `SecurityFixed` makes the response's security headers exactly the
+  declared ones when it is sent: each non-empty field replaces the handler's
+  value, and a security header whose field is empty is removed, in any
+  case. The inventory therefore lists every security header the endpoint
+  sends. At least one field must be set.
+- `SecurityHandler` leaves all of them to the handler and takes no fields.
+
+An HTML page, such as an OAuth consent page, declares its own fixed set with
+the page's `Content-Security-Policy` rather than setting the header in the
+handler.
 
 Like `Compression`, a `SecurityHeaders` is taken whole: a zero `Mode` takes
 the registry's, and fields without a `Mode` panic. An endpoint that declares
@@ -440,6 +447,7 @@ one header of the library's:
 
 ```go
 s := httpregistry.DefaultSecurityHeaders()
+s.ContentSecurityPolicy = "default-src 'self'; frame-ancestors 'none'; form-action 'self'"
 s.FrameOptions = "DENY"
 ```
 
@@ -448,7 +456,8 @@ The library default suits an API: `X-Content-Type-Options: nosniff`,
 response a browser renders may load nothing and cannot be framed),
 `Referrer-Policy: no-referrer`, and `Cross-Origin-Resource-Policy:
 same-origin` (no other site may embed it). `Strict-Transport-Security` is
-off, since the TLS-terminating proxy is the place for it.
+off, since the TLS-terminating proxy is the place for it. Chrome's PDF
+viewer still shows an inline PDF under this CSP.
 
 These headers cover only what the registry serves. An SPA's HTML and assets
 served by Caddy, or any other proxy, need their headers in that proxy's

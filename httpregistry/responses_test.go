@@ -224,7 +224,7 @@ func TestResponsePolicyResolution(t *testing.T) {
 		ETag:         httpregistry.ETagContent,
 		Compress:     httpregistry.Compression{Mode: httpregistry.CompressGzip, Level: 6},
 		SecurityHeaders: httpregistry.SecurityHeaders{
-			Mode:                      httpregistry.SecurityDefault,
+			Mode:                      httpregistry.SecurityFixed,
 			ContentTypeOptions:        "nosniff",
 			ContentSecurityPolicy:     "default-src 'none'; frame-ancestors 'none'",
 			ReferrerPolicy:            "no-referrer",

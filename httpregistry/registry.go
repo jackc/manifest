@@ -101,7 +101,7 @@ type Config struct {
 	// unmatched handler. Zero fields take the library's defaults: a 1 MiB
 	// request body limit, cross-origin protection, buffered responses,
 	// Cache-Control "private, no-cache" unless the handler sets its own, and
-	// API security headers (see SecurityHeaders).
+	// fixed API security headers (see SecurityHeaders).
 	Request  RequestPolicy
 	Response ResponsePolicy
 	// ResponseBufferBytes is the most a buffered response holds before it

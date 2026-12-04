@@ -6,20 +6,23 @@ import (
 	"strings"
 )
 
-// SecurityMode decides whether the registry sets security headers.
+// SecurityMode decides who sets the security headers.
 type SecurityMode string
 
 const (
-	// SecurityDefault sets each header the policy declares when the handler
-	// set none of that name, so a handler can replace any one of them.
-	SecurityDefault SecurityMode = "default"
-	// SecurityOff sets no security headers and takes none.
-	SecurityOff SecurityMode = "off"
+	// SecurityFixed makes the response's security headers exactly those the
+	// policy declares: each declared header replaces the handler's, and a
+	// security header the policy leaves empty is removed. The inventory
+	// therefore shows every security header the endpoint sends.
+	SecurityFixed SecurityMode = "fixed"
+	// SecurityHandler leaves the security headers to the handler and takes
+	// none.
+	SecurityHandler SecurityMode = "handler"
 )
 
 // SecurityHeaders is a security header policy, taken whole like Compression:
 // a zero Mode takes the registry's SecurityHeaders, and then every header
-// must be empty too. With SecurityDefault, an empty field sends no header of
+// must be empty too. With SecurityFixed, an empty field sends no header of
 // that name; at least one must be set. Values are checked when the policy is
 // resolved, and invalid ones panic.
 type SecurityHeaders struct {
@@ -50,7 +53,7 @@ type SecurityHeaders struct {
 // defaultSecurityHeaders suit an API: nothing a browser renders from the
 // response may load anything or be framed, and no other site may embed it.
 var defaultSecurityHeaders = SecurityHeaders{
-	Mode:                      SecurityDefault,
+	Mode:                      SecurityFixed,
 	ContentTypeOptions:        "nosniff",
 	ContentSecurityPolicy:     "default-src 'none'; frame-ancestors 'none'",
 	ReferrerPolicy:            "no-referrer",
@@ -61,6 +64,7 @@ var defaultSecurityHeaders = SecurityHeaders{
 // endpoint's or the registry's own from:
 //
 //	s := httpregistry.DefaultSecurityHeaders()
+//	s.ContentSecurityPolicy = "default-src 'self'; frame-ancestors 'none'"
 //	s.FrameOptions = "DENY"
 func DefaultSecurityHeaders() SecurityHeaders { return defaultSecurityHeaders }
 
@@ -98,35 +102,52 @@ func resolveSecurityHeaders(s, defaults SecurityHeaders) SecurityHeaders {
 			continue
 		}
 		set++
-		if s.Mode == SecurityOff {
-			panic("httpregistry: security mode off takes no headers")
+		if s.Mode == SecurityHandler {
+			panic("httpregistry: security mode handler takes no headers")
 		}
 		if !f.valid(v) {
 			panic(fmt.Sprintf("httpregistry: invalid %s value %q", f.name, v))
 		}
 	}
 	switch s.Mode {
-	case SecurityDefault:
+	case SecurityFixed:
 		if set == 0 {
-			panic("httpregistry: security mode default requires a header")
+			panic("httpregistry: security mode fixed requires a header")
 		}
-	case SecurityOff:
+	case SecurityHandler:
 	default:
 		panic(fmt.Sprintf("httpregistry: unknown security mode %q", s.Mode))
 	}
 	return s
 }
 
-// apply sets each declared header the handler did not set.
+// apply makes h's security headers those s fixes.
 func (s SecurityHeaders) apply(h http.Header) {
-	if s.Mode != SecurityDefault {
+	if s.Mode != SecurityFixed {
 		return
 	}
-	for _, f := range securityHeaderFields {
-		if v := *f.value(&s); v != "" && len(h[f.name]) == 0 {
-			h[f.name] = []string{v}
+	// A handler that wrote to the map directly may have used another case.
+	for k := range h {
+		if c := http.CanonicalHeaderKey(k); c != k && isSecurityHeader(c) {
+			delete(h, k)
 		}
 	}
+	for _, f := range securityHeaderFields {
+		if v := *f.value(&s); v != "" {
+			h[f.name] = []string{v}
+		} else {
+			delete(h, f.name)
+		}
+	}
+}
+
+func isSecurityHeader(name string) bool {
+	for _, f := range securityHeaderFields {
+		if f.name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func oneOf(values ...string) func(string) bool {

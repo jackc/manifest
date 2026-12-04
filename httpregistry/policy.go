@@ -95,8 +95,8 @@ type ResponsePolicy struct {
 	ETag ETagMode `json:"etag"`
 	// Compress decides whether and how the response is compressed.
 	Compress Compression `json:"compress"`
-	// SecurityHeaders are set on every response, streamed or buffered,
-	// unless the handler set its own.
+	// SecurityHeaders decides who sets the browser security headers on
+	// every response, streamed or buffered.
 	SecurityHeaders SecurityHeaders `json:"security_headers"`
 }
 
