@@ -72,11 +72,13 @@ type requestKey struct{}
 type requestState struct {
 	start    time.Time
 	conn     *http.ResponseController // the server's writer, for deadlines
+	body     *trackedBody             // nil when the request has none
 	id       string
 	clientIP netip.Addr
 	matched  string
 	policy   ResponsePolicy // the entered endpoint's, or the registry default
-	deadline time.Time      // the entered endpoint's; zero for none
+	entered  bool
+	deadline time.Time // the entered endpoint's; zero for none
 	mu       sync.Mutex
 	attrs    []slog.Attr
 	err      error
@@ -153,15 +155,27 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 		// as a cookie from an operation that did not finish.
 		headers := w.Header().Clone()
 		st := &requestState{start: start, conn: http.NewResponseController(w), id: id, clientIP: cfg.ClientIP.clientIP(req), policy: cfg.Response}
-		// The default timeout covers requests no endpoint enters, such as
-		// ServeMux's redirects; entering an endpoint replaces it.
-		st.connDeadlines(cfg.Request.Timeout)
 		ctx := context.WithValue(req.Context(), requestKey{}, st)
+		inner := req.WithContext(ctx)
+		if req.Body != nil && req.Body != http.NoBody {
+			st.body = &trackedBody{ReadCloser: req.Body}
+			inner.Body = st.body
+		}
 		rw := &responseWriter{ResponseWriter: w, req: req, st: st, limit: cfg.ResponseBufferBytes}
 
 		defer func() {
 			p := recover()
 			timedOut := st.timedOut()
+			st.mu.Lock()
+			entered := st.entered
+			st.mu.Unlock()
+			if !entered && !rw.hijacked {
+				// No endpoint set deadlines, as for ServeMux's redirects:
+				// the default bounds writing the response and discarding
+				// an unread body. It is set only now, since before routing
+				// it could cut short an endpoint with a longer timeout.
+				st.connDeadlines(cfg.Request.Timeout)
+			}
 			var stack []byte
 			abort := false
 			if p == nil && timedOut && rw.status == 0 && !rw.hijacked {
@@ -236,7 +250,7 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 			}
 		}()
 
-		next.ServeHTTP(rw, req.WithContext(ctx))
+		next.ServeHTTP(rw, inner)
 	})
 }
 

@@ -28,18 +28,48 @@ type RequestPolicy struct {
 	Timeout time.Duration `json:"-"`
 }
 
-// MarshalJSON writes Timeout as a string, since encoding/json/v2 has no
-// default representation for a time.Duration.
+// requestPolicyJSON is RequestPolicy with Timeout as a string, since
+// encoding/json/v2 has no default representation for a time.Duration.
+type requestPolicyJSON struct {
+	requestPolicyFields
+	Timeout string `json:"timeout"`
+}
+
+type requestPolicyFields RequestPolicy
+
+// MarshalJSON writes Timeout as time.Duration's string, such as "30s", or
+// "none" for NoTimeout.
 func (p RequestPolicy) MarshalJSON() ([]byte, error) {
-	type fields RequestPolicy
 	timeout := "none"
 	if p.Timeout != NoTimeout {
 		timeout = p.Timeout.String()
 	}
-	return json.Marshal(struct {
-		fields
-		Timeout string `json:"timeout"`
-	}{fields(p), timeout})
+	return json.Marshal(requestPolicyJSON{requestPolicyFields(p), timeout})
+}
+
+// UnmarshalJSON reads what MarshalJSON writes. A missing or empty timeout is
+// zero, which takes the default; a negative one is an error.
+func (p *RequestPolicy) UnmarshalJSON(data []byte) error {
+	var v requestPolicyJSON
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*p = RequestPolicy(v.requestPolicyFields)
+	switch v.Timeout {
+	case "":
+	case "none":
+		p.Timeout = NoTimeout
+	default:
+		d, err := time.ParseDuration(v.Timeout)
+		if err != nil {
+			return fmt.Errorf("httpregistry: request timeout: %w", err)
+		}
+		if d < 0 {
+			return fmt.Errorf("httpregistry: request timeout %q is negative", v.Timeout)
+		}
+		p.Timeout = d
+	}
+	return nil
 }
 
 // BufferMode decides when a response is sent.

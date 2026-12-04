@@ -287,11 +287,16 @@ registry:
 - gives the request's context that deadline, so database queries and
   outgoing calls made with it are canceled, and a handler that checks
   `ctx.Err()` sees `context.DeadlineExceeded`;
-- sets the connection's read deadline a moment later (half the timeout, at
-  most a second), so a client that trickles the request body is cut off: a
-  body read then fails with a timeout `net.Error`, which a binding reports
-  as an `InputError`. The gap lets the context's deadline arrive first,
-  since `net/http` cancels the request's context when a read fails;
+- while part of the request body is unread, sets the connection's read
+  deadline a moment later (half the timeout, at most a second), so a client
+  that trickles the body is cut off: a body read then fails with a timeout
+  `net.Error`, which a binding reports as an `InputError`, and `net/http`
+  does not reuse the connection. The gap lets the context's deadline arrive
+  first, since `net/http` cancels the request's context when a read fails.
+  Once the body is finished (read to its end, failed, or closed), or when
+  there is none, `net/http` reads the connection in the background to notice
+  the client leaving, and a read deadline firing there would cancel the
+  context of every later request on the connection, so none is set;
 - sets the connection's write deadline a further `Timeout` after the
   deadline, so a buffered response written when the handler returns, and a
   handler that answers at its deadline, still reach the client, while a
@@ -307,13 +312,20 @@ write stands, since its work may have finished: an error writer that should
 answer a timeout differently checks for `context.DeadlineExceeded` itself.
 Either way the record's `TimedOut` is set.
 
-Before routing, the registry sets the connection's deadlines from
-`Config.Request.Timeout`, so requests no endpoint enters, such as `ServeMux`'s
-redirects, are bounded too; their context has no deadline. Entering an
-endpoint replaces them. `NoTimeout` clears them and sets no context deadline:
-declare it for event streams, long uploads and downloads, and handlers that
-hijack the connection, which otherwise keeps the deadlines set before the
-hijack.
+Nothing is set before routing, so global stages run under the server's
+deadlines, if any, and an endpoint with a longer timeout than the default is
+never cut short. A request no endpoint enters, such as one `ServeMux`
+redirects, gets the connection deadlines of `Config.Request.Timeout`, counted
+from arrival, once the global stages return, bounding the response's write
+and the discarding of an unread body; its context has no deadline.
+
+`NoTimeout` clears the connection's deadlines and sets no context deadline.
+Declare it for event streams, long uploads and downloads, and handlers that
+hijack the connection for long-lived use, such as WebSockets. `net/http`
+clears the connection's deadlines when it is hijacked, so a handler that
+needs bounded I/O afterwards sets its own on the returned `net.Conn`; the
+request context's deadline still applies, which is why such an endpoint
+declares `NoTimeout`.
 
 The registry sets the connection's read and write deadlines for every
 request, replacing `http.Server`'s `ReadTimeout` and `WriteTimeout`, so one
@@ -322,8 +334,9 @@ server serves short requests and long streams alike. `ReadHeaderTimeout` and
 such as Caddy, the endpoint's `Timeout` is what bounds a slow client. A
 writer that cannot set deadlines, such as `httptest.ResponseRecorder`,
 returns `http.ErrNotSupported`, and only the context's deadline applies.
-`net/http` clears the deadlines when the response is finished, so they do not
-reach the next request on the connection.
+`net/http` clears the write deadline when the response is finished and sets
+its own read deadline before reading the next request, so neither reaches the
+next request on the connection.
 
 ### Cross-origin protection
 
@@ -627,7 +640,8 @@ none), `recovered` and `timed_out` are `default` or `custom`, `request_id` repor
 `Config.RequestID`, `client_ip` reports `Config.ClientIP`'s trusted proxies,
 and `cross_origin` reports `Config.CrossOrigin`'s trusted origins and whether
 `denied` is `default` or `custom`. A request policy's `timeout` is a string,
-such as `"30s"`, or `"none"` for `NoTimeout`. The schema version is 8.
+such as `"30s"`, or `"none"` for `NoTimeout`; `RequestPolicy` decodes it
+back. The schema version is 8.
 
 The registry establishes installed dispatch and wrapper construction. A binding
 establishes parameter mapping and its direct operation handle. Wrapper names,

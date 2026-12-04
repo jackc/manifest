@@ -3,8 +3,10 @@ package httpregistry_test
 import (
 	"bufio"
 	"context"
+	jsonv1 "encoding/json"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -334,4 +336,136 @@ func TestTimeoutWithoutDeadlineSupport(t *testing.T) {
 	h.ServeHTTP(struct{ http.ResponseWriter }{w}, httptest.NewRequest("GET", "/x", nil))
 	require.True(t, errors.Is(ctxErr, context.DeadlineExceeded))
 	require.Equal(t, 503, w.Code)
+}
+
+// getReused sends a request with the client and reports the response body and
+// whether the client reused a connection.
+func getReused(t *testing.T, client *http.Client, method, url, body string) (string, bool) {
+	t.Helper()
+	var reused bool
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused }})
+	req, err := http.NewRequestWithContext(ctx, method, url, strings.NewReader(body))
+	require.NoError(t, err)
+	if body == "" {
+		req.Body = http.NoBody
+	}
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	got, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	require.NoError(t, err)
+	return string(got), reused
+}
+
+func TestTimeoutDoesNotCancelTheConnectionsNextRequest(t *testing.T) {
+	// A stage that reads the body before the endpoint is entered.
+	readFirst := httpregistry.Stage{Name: "read-first", Wrap: func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Read-First") != "" {
+				b, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(strings.NewReader(string(b)))
+			}
+			next.ServeHTTP(w, r)
+		})
+	}}
+	h := timeoutRegistry(httpregistry.Config{Stages: []httpregistry.Stage{readFirst}}, httpregistry.RequestPolicy{Timeout: 200 * time.Millisecond}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		if r.URL.Path == "/next" {
+			_, _ = io.WriteString(w, fmt.Sprint(r.Context().Err()))
+			return
+		}
+		<-r.Context().Done()
+		// Past the read deadline (deadline + 100ms), before the write
+		// deadline (deadline + 200ms).
+		time.Sleep(150 * time.Millisecond)
+	})
+	for _, tc := range []struct {
+		name, method, body string
+		readFirst          bool
+	}{
+		{name: "no body", method: "GET"},
+		{name: "body read by the handler", method: "POST", body: "data"},
+		{name: "body read before the endpoint", method: "POST", body: "data", readFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(h)
+			defer srv.Close()
+			client := srv.Client()
+			if tc.readFirst {
+				client = &http.Client{Transport: headerTransport{client.Transport, "Read-First"}}
+			}
+			body, _ := getReused(t, client, tc.method, srv.URL+"/slow", tc.body)
+			require.Equal(t, "Service Unavailable\n", body)
+			body, reused := getReused(t, client, "GET", srv.URL+"/next", "")
+			require.True(t, reused)
+			require.Equal(t, "<nil>", body, "the next request's context is live")
+		})
+	}
+}
+
+type headerTransport struct {
+	http.RoundTripper
+	header string
+}
+
+func (t headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set(t.header, "1")
+	return t.RoundTripper.RoundTrip(r)
+}
+
+func TestNoTimeoutEndpointOutlastsTheDefaultInGlobalStages(t *testing.T) {
+	slow := httpregistry.Stage{Name: "slow", Wrap: func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(170 * time.Millisecond)
+			next.ServeHTTP(w, r)
+		})
+	}}
+	cfg := httpregistry.Config{Stages: []httpregistry.Stage{slow}, Request: httpregistry.RequestPolicy{Timeout: 50 * time.Millisecond}}
+	h := timeoutRegistry(cfg, httpregistry.RequestPolicy{Timeout: httpregistry.NoTimeout}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		_, _ = fmt.Fprintf(w, "%s %v %v", b, err, r.Context().Err())
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	body, _ := getReused(t, srv.Client(), "GET", srv.URL+"/a", "")
+	require.Equal(t, " <nil> <nil>", body)
+	body, _ = getReused(t, srv.Client(), "POST", srv.URL+"/a", "data")
+	require.Equal(t, "data <nil> <nil>", body)
+}
+
+func TestRequestPolicyJSONRoundTrip(t *testing.T) {
+	for _, p := range []httpregistry.RequestPolicy{
+		{MaxBodyBytes: 8, CrossOrigin: httpregistry.CrossOriginAllow, Timeout: httpregistry.NoTimeout},
+		{MaxBodyBytes: httpregistry.NoBodyLimit, CrossOrigin: httpregistry.CrossOriginProtect, Timeout: 1500 * time.Millisecond},
+		{},
+	} {
+		data, err := json.Marshal(p)
+		require.NoError(t, err)
+		var got httpregistry.RequestPolicy
+		require.NoError(t, json.Unmarshal(data, &got), "%s", data)
+		require.Equal(t, p, got, "%s", data)
+		data, err = jsonv1.Marshal(p)
+		require.NoError(t, err)
+		got = httpregistry.RequestPolicy{}
+		require.NoError(t, jsonv1.Unmarshal(data, &got), "%s", data)
+		require.Equal(t, p, got, "%s", data)
+	}
+
+	var got httpregistry.RequestPolicy
+	require.NoError(t, json.Unmarshal([]byte(`{"max_body_bytes":4}`), &got))
+	require.Equal(t, httpregistry.RequestPolicy{MaxBodyBytes: 4}, got, "a missing timeout takes the default")
+	require.ErrorContains(t, json.Unmarshal([]byte(`{"timeout":"soon"}`), &got), "httpregistry: request timeout")
+	require.ErrorContains(t, json.Unmarshal([]byte(`{"timeout":"-1s"}`), &got), "negative")
+
+	// A whole inventory decodes with its timeouts.
+	r := httpregistry.New(compiler, httpregistry.Config{})
+	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/events", Request: httpregistry.RequestPolicy{Timeout: httpregistry.NoTimeout}}, httpregistry.Custom(http.NotFoundHandler()))
+	data, err := json.Marshal(r.Inventory())
+	require.NoError(t, err)
+	var inv httpregistry.Inventory[metadata]
+	require.NoError(t, json.Unmarshal(data, &inv))
+	require.Equal(t, httpregistry.NoTimeout, inv.Endpoints[0].Request.Timeout)
+	require.Equal(t, 30*time.Second, inv.DefaultRequest.Timeout)
 }

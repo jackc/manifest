@@ -360,6 +360,7 @@ func enter(path string, timeout time.Duration, policy ResponsePolicy, next http.
 		}
 		deadline := st.connDeadlines(timeout)
 		st.mu.Lock()
+		st.entered = true
 		st.matched = path
 		st.policy = policy
 		st.deadline = deadline
