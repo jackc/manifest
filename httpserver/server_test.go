@@ -272,6 +272,72 @@ func TestListenerCloseError(t *testing.T) {
 	}
 }
 
+// With ctx already done, Shutdown may finish before Serve takes the
+// listener, and Serve then closes it itself and returns ErrServerClosed.
+// The close error is reported whichever path closed the listener.
+func TestListenerCloseErrorAtStartup(t *testing.T) {
+	for range 20 {
+		inner, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		srv := httpserver.New(ok, httpserver.Config{IgnoreSignals: true, Listener: closeErrListener{inner, errors.New("close failed")}})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err = srv.Run(ctx)
+		require.ErrorContains(t, err, "httpserver: close listener: close failed")
+		require.NotErrorIs(t, err, httpserver.ErrShutdownIncomplete)
+	}
+}
+
+// slowCloseListener takes longer than the grace period to close, and fails
+// with a bare context error.
+type slowCloseListener struct {
+	net.Listener
+	delay time.Duration
+}
+
+func (l slowCloseListener) Close() error {
+	time.Sleep(l.delay)
+	l.Listener.Close()
+	return context.DeadlineExceeded
+}
+
+// A listener close that outlasts the grace period, with no request in
+// flight, is a close error, not an incomplete drain, even though its error
+// equals the grace context's.
+func TestSlowListenerCloseIsNotIncompleteDrain(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	ln := slowCloseListener{inner, 150 * time.Millisecond}
+	r := start(t, ok, httpserver.Config{IgnoreSignals: true, Listener: ln, ShutdownTimeout: 50 * time.Millisecond})
+	resp, err := http.Get(r.url("/")) // Serve is running
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	r.cancel()
+	err = r.wait(t)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "httpserver: close listener:")
+	require.NotErrorIs(t, err, httpserver.ErrShutdownIncomplete)
+}
+
+// wrappedClosedListener fails Accept with an error that wraps
+// http.ErrServerClosed, before any shutdown.
+type wrappedClosedListener struct{ net.Listener }
+
+func (l wrappedClosedListener) Accept() (net.Conn, error) {
+	return nil, fmt.Errorf("socket gone: %w", http.ErrServerClosed)
+}
+
+// Only the bare http.ErrServerClosed that Shutdown causes is expected; a
+// listener error that wraps it is still reported.
+func TestWrappedServerClosedIsReported(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := httpserver.New(ok, httpserver.Config{IgnoreSignals: true, Listener: wrappedClosedListener{inner}})
+	err = srv.Run(context.Background())
+	require.ErrorContains(t, err, "httpserver: serve: socket gone")
+}
+
 func TestShutdownDrainsInFlightRequests(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})

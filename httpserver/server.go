@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -175,10 +176,11 @@ func (s *Server) Config() Config {
 // shuts down the same way, so connections already accepted do not go on
 // serving after it returns.
 //
-// Run returns nil after a complete graceful shutdown, an error wrapping
-// ErrShutdownIncomplete if connections had to be closed, the error that
-// stopped it listening or serving, or an error from closing the listener.
-// It does not wait for handlers whose connections it closed to return.
+// Run returns nil after a complete graceful shutdown. Otherwise it returns,
+// joined, each of: an error wrapping ErrShutdownIncomplete if connections
+// had to be closed, the error that stopped it listening or serving, and the
+// error from closing the listener, whichever path closed it. It does not
+// wait for handlers whose connections it closed to return.
 //
 // Requests' contexts carry ctx's values but are not canceled when ctx is,
 // so cancelling ctx lets in-flight requests finish.
@@ -194,6 +196,10 @@ func (s *Server) Run(ctx context.Context) error {
 			return fmt.Errorf("httpserver: %w", err)
 		}
 	}
+	// Shutdown, Close, and Serve's own cleanup each close the listener, and
+	// each discards the error in some order of events, so record it once.
+	cl := &closeOnce{Listener: ln}
+	ln = cl
 
 	var signals chan os.Signal
 	if !s.cfg.IgnoreSignals {
@@ -219,22 +225,54 @@ func (s *Server) Run(ctx context.Context) error {
 	case <-signals:
 		signalsSeen = 1
 	}
-	err := s.shutdown(signals, signalsSeen, cancelBase)
+	shutdownErr := s.shutdown(signals, signalsSeen, cancelBase, cl)
 	if !serveDone {
 		// Serve may have failed on its own before Shutdown began, after
-		// ctx or a signal won the select above; only the ErrServerClosed
-		// that Shutdown causes is expected.
+		// ctx or a signal won the select above.
 		serveErr = <-served
 	}
-	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-		return errors.Join(fmt.Errorf("httpserver: serve: %w", serveErr), err)
+	// Shutdown makes Serve return the bare sentinel; a listener's own error
+	// that merely wraps it is still a failure.
+	if serveErr == http.ErrServerClosed {
+		serveErr = nil
 	}
-	return err
+	if serveErr != nil {
+		serveErr = fmt.Errorf("httpserver: serve: %w", serveErr)
+	}
+	var closeErr error
+	if err := cl.Close(); err != nil {
+		closeErr = fmt.Errorf("httpserver: close listener: %w", err.(*listenerCloseError).err)
+	}
+	return errors.Join(shutdownErr, serveErr, closeErr)
 }
+
+// closeOnce closes its listener once and returns that result, wrapped in a
+// listenerCloseError, from every call, so Run can tell it apart from the
+// context errors http.Server.Shutdown returns.
+type closeOnce struct {
+	net.Listener
+	once sync.Once
+	err  error
+}
+
+func (l *closeOnce) Close() error {
+	l.once.Do(func() {
+		if err := l.Listener.Close(); err != nil {
+			l.err = &listenerCloseError{err}
+		}
+	})
+	return l.err
+}
+
+type listenerCloseError struct{ err error }
+
+func (e *listenerCloseError) Error() string { return e.err.Error() }
+func (e *listenerCloseError) Unwrap() error { return e.err }
 
 // shutdown shuts the server down gracefully, closing what remains when the
 // grace period expires or the second signal of the run arrives.
-func (s *Server) shutdown(signals <-chan os.Signal, signalsSeen int, cancelBase context.CancelFunc) error {
+// Listener close errors are left to Run, which reads them from cl.
+func (s *Server) shutdown(signals <-chan os.Signal, signalsSeen int, cancelBase context.CancelFunc, cl *closeOnce) error {
 	grace, cancelGrace := context.Background(), context.CancelFunc(func() {})
 	if s.cfg.ShutdownTimeout != NoTimeout {
 		grace, cancelGrace = context.WithTimeout(grace, s.cfg.ShutdownTimeout)
@@ -258,14 +296,10 @@ func (s *Server) shutdown(signals <-chan os.Signal, signalsSeen int, cancelBase 
 	}()
 
 	err := s.http.Shutdown(grace)
-	if err == nil {
+	// Shutdown returns the listener's close error, which cl wraps in its own
+	// type, only once requests drained; any other error is grace's.
+	if err == nil || err == cl.Close() {
 		return nil
-	}
-	// Shutdown returns grace's own error when the grace period ended first.
-	// Anything else, even an error wrapping a context error, came from
-	// closing the listener after requests drained.
-	if gerr := grace.Err(); gerr == nil || err != gerr {
-		return fmt.Errorf("httpserver: close listener: %w", err)
 	}
 	cancelBase()
 	_ = s.http.Close()

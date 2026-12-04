@@ -111,14 +111,23 @@ permanently, `Run` shuts down the same way before returning. Connections
 it had already accepted therefore stop serving before the caller tears
 down what the handler depends on.
 
-`Run` returns nil after a complete graceful shutdown. When it had to close
-connections, it returns an error wrapping `ErrShutdownIncomplete` that says
-why: `grace period of 30s expired` or `received a second signal,
-interrupt`. It returns other errors when it cannot listen, when serving
-fails, or when closing the listener fails after requests drained, and
-`ErrRunCalled` if called again. When serving fails and shutdown is also
-incomplete, it returns both errors joined. It does not wait for handlers whose
-connections it closed to return.
+`Run` returns nil after a complete graceful shutdown. Otherwise it
+returns every error that applies, joined:
+
+- an error wrapping `ErrShutdownIncomplete` when it had to close
+  connections, saying why: `grace period of 30s expired` or `received a
+  second signal, interrupt`;
+- `httpserver: serve: …` when serving failed. Only the bare
+  `http.ErrServerClosed` that shutdown causes is expected; a listener error
+  that wraps it is still reported;
+- `httpserver: close listener: …` when closing the listener failed. Shutdown,
+  a forced close, or `Serve` itself may close it, depending on timing.
+  `Run` records the result of the one close, so the error is never lost
+  and never mistaken for an incomplete drain.
+
+It returns `httpserver: listen …` when it cannot listen, and `ErrRunCalled`
+if called again. It does not wait for handlers whose connections it closed
+to return.
 
 A request's context carries `ctx`'s values but is not canceled when `ctx`
 is: cancelling `ctx` starts the drain rather than aborting in-flight work.
