@@ -115,6 +115,8 @@ func TestTimedOutHandlerThatWroteNothingGets503(t *testing.T) {
 	require.Equal(t, "Service Unavailable\n", w.Body.String())
 	require.Empty(t, w.Header().Get("Set-Cookie"), "headers from the unfinished handler are dropped")
 	require.NotEmpty(t, w.Header().Get(httpregistry.RequestIDHeader))
+	require.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"), "the endpoint's security headers apply")
+	require.Empty(t, w.Header().Get("Connection"), "no read deadline was set, so the connection is kept")
 	rec := out.one(t)
 	require.Equal(t, "ERROR", rec["level"])
 	require.EqualValues(t, 503, rec["http.response.status_code"])
@@ -369,7 +371,9 @@ func TestTimeoutDoesNotCancelTheConnectionsNextRequest(t *testing.T) {
 		})
 	}}
 	h := timeoutRegistry(httpregistry.Config{Stages: []httpregistry.Stage{readFirst}}, httpregistry.RequestPolicy{Timeout: 200 * time.Millisecond}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.ReadAll(r.Body)
+		if r.URL.Path != "/slow-noread" {
+			_, _ = io.ReadAll(r.Body)
+		}
 		if r.URL.Path == "/next" {
 			_, _ = io.WriteString(w, fmt.Sprint(r.Context().Err()))
 			return
@@ -379,25 +383,52 @@ func TestTimeoutDoesNotCancelTheConnectionsNextRequest(t *testing.T) {
 		// deadline (deadline + 200ms).
 		time.Sleep(150 * time.Millisecond)
 	})
+	// Wrappers outside the registry.
+	maxBytes := func(h http.Handler) http.Handler { return http.MaxBytesHandler(h, 1<<20) }
+	readOutside := func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(strings.NewReader(string(b)))
+			h.ServeHTTP(w, r)
+		})
+	}
 	for _, tc := range []struct {
 		name, method, body string
 		readFirst          bool
+		outer              func(http.Handler) http.Handler
+		// noRead leaves the body to the outer reader alone, so the
+		// registry never sees it finished: its read deadline may fire
+		// during net/http's background read, and the connection is closed
+		// rather than reused.
+		noRead bool
 	}{
 		{name: "no body", method: "GET"},
 		{name: "body read by the handler", method: "POST", body: "data"},
 		{name: "body read before the endpoint", method: "POST", body: "data", readFirst: true},
+		{name: "no body under MaxBytesHandler", method: "GET", outer: maxBytes},
+		{name: "body under MaxBytesHandler", method: "POST", body: "data", outer: maxBytes},
+		{name: "body read outside the registry", method: "POST", body: "data", outer: readOutside},
+		{name: "body read only outside the registry", method: "POST", body: "data", outer: readOutside, noRead: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(h)
+			served := h
+			if tc.outer != nil {
+				served = tc.outer(h)
+			}
+			srv := httptest.NewServer(served)
 			defer srv.Close()
 			client := srv.Client()
 			if tc.readFirst {
 				client = &http.Client{Transport: headerTransport{client.Transport, "Read-First"}}
 			}
-			body, _ := getReused(t, client, tc.method, srv.URL+"/slow", tc.body)
+			path := "/slow"
+			if tc.noRead {
+				path = "/slow-noread"
+			}
+			body, _ := getReused(t, client, tc.method, srv.URL+path, tc.body)
 			require.Equal(t, "Service Unavailable\n", body)
 			body, reused := getReused(t, client, "GET", srv.URL+"/next", "")
-			require.True(t, reused)
+			require.Equal(t, !tc.noRead, reused)
 			require.Equal(t, "<nil>", body, "the next request's context is live")
 		})
 	}

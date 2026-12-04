@@ -293,10 +293,19 @@ registry:
   `net.Error`, which a binding reports as an `InputError`, and `net/http`
   does not reuse the connection. The gap lets the context's deadline arrive
   first, since `net/http` cancels the request's context when a read fails.
-  Once the body is finished (read to its end, failed, or closed), or when
-  there is none, `net/http` reads the connection in the background to notice
-  the client leaving, and a read deadline firing there would cancel the
-  context of every later request on the connection, so none is set;
+  Once the body is finished (read to its end, failed, or closed), `net/http`
+  reads the connection in the background to notice the client leaving, and
+  a read deadline firing there would cancel the context of every later
+  request on the connection. So none is set for a request whose
+  `Content-Length` is zero (wrappers such as `http.MaxBytesHandler` hide an
+  empty body but not its length), and the deadline is cleared as soon as
+  the registry sees the body finished. A handler outside the registry that
+  reads the body hides that too: if the deadline then passes before the
+  handler returns, an HTTP/1.x response that has not been sent closes the
+  connection (`Connection: close`). Such a connection could not be reused
+  safely, and one whose body read was cut off would not be reused anyway.
+  A response already sent cannot close it, so do not read the body outside
+  the registry for a streaming endpoint with a timeout;
 - sets the connection's write deadline a further `Timeout` after the
   deadline, so a buffered response written when the handler returns, and a
   handler that answers at its deadline, still reach the client, while a
