@@ -417,12 +417,12 @@ every endpoint's effective headers by name:
 |---|---|---|
 | `ContentTypeOptions` | `X-Content-Type-Options` | `nosniff` |
 | `ContentSecurityPolicy` | `Content-Security-Policy` | any header value |
-| `ReferrerPolicy` | `Referrer-Policy` | policy tokens separated by commas, spaces, and tabs |
+| `ReferrerPolicy` | `Referrer-Policy` | policy tokens separated by commas, with optional spaces or tabs around each comma |
 | `CrossOriginResourcePolicy` | `Cross-Origin-Resource-Policy` | `same-origin`, `same-site`, `cross-origin` |
 | `CrossOriginOpenerPolicy` | `Cross-Origin-Opener-Policy` | `same-origin`, `same-origin-allow-popups`, `noopener-allow-popups`, `unsafe-none` |
 | `FrameOptions` | `X-Frame-Options` | `DENY`, `SAMEORIGIN` |
 | `PermissionsPolicy` | `Permissions-Policy` | any header value |
-| `StrictTransportSecurity` | `Strict-Transport-Security` | `;`-separated directives, none repeated, with `max-age` a decimal number of seconds, quoted or not |
+| `StrictTransportSecurity` | `Strict-Transport-Security` | `;`-separated directives, none repeated, with `max-age` a decimal number of seconds, quoted or not, and no value on `includeSubDomains` or `preload` |
 
 "Any header value" is visible ASCII, spaces, and tabs, without leading or
 trailing whitespace. An invalid value panics, quoting it.

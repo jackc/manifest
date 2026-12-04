@@ -54,10 +54,15 @@ func (w *responseWriter) WriteHeader(code int) {
 	if code < 200 && code != http.StatusSwitchingProtocols {
 		// Informational responses go out at once and do not choose the
 		// status. They carry the current headers, so the security headers
-		// are fixed first: a browser may act on a 103's preload links
-		// before the final response arrives.
-		w.policy().SecurityHeaders.apply(w.Header())
+		// are fixed for them: a browser may act on a 103's preload links
+		// before the final response arrives. The header map is shared with
+		// the final response, which may be sent under another policy once
+		// routing has chosen an endpoint, so it is restored afterwards.
+		h := w.Header()
+		saved := securityHeaderKeys(h)
+		w.policy().SecurityHeaders.apply(h)
 		w.ResponseWriter.WriteHeader(code)
+		restoreSecurityHeaders(h, saved)
 		return
 	}
 	if w.status != 0 {

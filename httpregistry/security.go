@@ -141,6 +141,30 @@ func (s SecurityHeaders) apply(h http.Header) {
 	}
 }
 
+// securityHeaderKeys copies the security headers in h, in whatever case
+// their keys are.
+func securityHeaderKeys(h http.Header) http.Header {
+	saved := http.Header{}
+	for k, v := range h {
+		if isSecurityHeader(http.CanonicalHeaderKey(k)) {
+			saved[k] = v
+		}
+	}
+	return saved
+}
+
+// restoreSecurityHeaders makes h's security headers those saved holds.
+func restoreSecurityHeaders(h, saved http.Header) {
+	for k := range h {
+		if isSecurityHeader(http.CanonicalHeaderKey(k)) {
+			delete(h, k)
+		}
+	}
+	for k, v := range saved {
+		h[k] = v
+	}
+}
+
 func isSecurityHeader(name string) bool {
 	for _, f := range securityHeaderFields {
 		if f.name == name {
@@ -191,7 +215,8 @@ func validReferrerPolicy(v string) bool {
 }
 
 // validHSTS accepts RFC 6797's directive list: directive names are tokens,
-// none repeated, and max-age appears with a decimal value, quoted or not.
+// none repeated, max-age appears with a decimal value, quoted or not, and
+// includeSubDomains and preload have no value.
 // Other directives' values are not checked, but may not contain ";".
 func validHSTS(v string) bool {
 	if !validFieldValue(v) {
@@ -217,6 +242,10 @@ func validHSTS(v string) bool {
 			if !hasValue || value == "" || strings.Trim(value, "0123456789") != "" {
 				return false
 			}
+		}
+		// These take no value; a browser ignores the whole header otherwise.
+		if hasValue && (name == "includesubdomains" || name == "preload") {
+			return false
 		}
 	}
 	return seen["max-age"]
