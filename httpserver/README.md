@@ -118,8 +118,9 @@ returns every error that applies, joined:
   connections, saying why: `grace period of 30s expired` or `received a
   second signal, interrupt`;
 - `httpserver: serve: …` when serving failed. Only the bare
-  `http.ErrServerClosed` that shutdown causes is expected; a listener error
-  that wraps it is still reported;
+  `http.ErrServerClosed` that shutdown causes is expected. A listener whose
+  `Accept` returns that sentinel, bare or wrapped, before shutdown is still
+  reported;
 - `httpserver: close listener: …` when closing the listener failed. Shutdown,
   a forced close, or `Serve` itself may close it, depending on timing.
   `Run` records the result of the one close, so the error is never lost

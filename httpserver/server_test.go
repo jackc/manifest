@@ -338,6 +338,22 @@ func TestWrappedServerClosedIsReported(t *testing.T) {
 	require.ErrorContains(t, err, "httpserver: serve: socket gone")
 }
 
+// bareClosedListener fails Accept with http.ErrServerClosed itself.
+type bareClosedListener struct{ net.Listener }
+
+func (l bareClosedListener) Accept() (net.Conn, error) { return nil, http.ErrServerClosed }
+
+// A listener that stops on its own with the bare sentinel, before any
+// shutdown, is still a serve failure, not a clean shutdown.
+func TestBareServerClosedFromListenerIsReported(t *testing.T) {
+	inner, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := httpserver.New(ok, httpserver.Config{IgnoreSignals: true, Listener: bareClosedListener{inner}})
+	err = srv.Run(context.Background())
+	require.ErrorContains(t, err, "httpserver: serve: listener accept:")
+	require.ErrorIs(t, err, http.ErrServerClosed)
+}
+
 func TestShutdownDrainsInFlightRequests(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})

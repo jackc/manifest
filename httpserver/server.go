@@ -231,8 +231,8 @@ func (s *Server) Run(ctx context.Context) error {
 		// ctx or a signal won the select above.
 		serveErr = <-served
 	}
-	// Shutdown makes Serve return the bare sentinel; a listener's own error
-	// that merely wraps it is still a failure.
+	// Shutdown makes Serve return the bare sentinel. A listener's own error
+	// that wraps it is still a failure, and cl wraps a bare one.
 	if serveErr == http.ErrServerClosed {
 		serveErr = nil
 	}
@@ -248,7 +248,9 @@ func (s *Server) Run(ctx context.Context) error {
 
 // closeOnce closes its listener once and returns that result, wrapped in a
 // listenerCloseError, from every call, so Run can tell it apart from the
-// context errors http.Server.Shutdown returns.
+// context errors http.Server.Shutdown returns. It also wraps a bare
+// http.ErrServerClosed from Accept, so Run can tell a listener that stopped
+// on its own from the sentinel Shutdown makes Serve return.
 type closeOnce struct {
 	net.Listener
 	once sync.Once
@@ -262,6 +264,14 @@ func (l *closeOnce) Close() error {
 		}
 	})
 	return l.err
+}
+
+func (l *closeOnce) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == http.ErrServerClosed {
+		err = fmt.Errorf("listener accept: %w", err)
+	}
+	return c, err
 }
 
 type listenerCloseError struct{ err error }
