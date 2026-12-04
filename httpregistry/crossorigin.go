@@ -60,20 +60,12 @@ func newCrossOrigin(c CrossOriginConfig) crossOrigin {
 		co.entry.TrustedOrigins = []string{}
 	}
 	for i, o := range c.TrustedOrigins {
-		// An origin with user information may hold a password, and the
-		// errors of url.Parse and AddTrustedOrigin quote the whole value, so
-		// it is checked first and never quoted.
-		u, err := url.Parse(o)
-		if err != nil {
-			panic(fmt.Sprintf("httpregistry: trusted origin %d: %v", i, err.(*url.Error).Err))
-		}
-		// AddTrustedOrigin accepts user information, but a browser's Origin
-		// never carries it, so such an origin would never match.
-		if u.User != nil {
-			panic(fmt.Sprintf("httpregistry: trusted origin %s://%s has user information", u.Scheme, u.Host))
+		if reason := invalidOrigin(o); reason != "" {
+			panic(fmt.Sprintf("httpregistry: CrossOrigin.TrustedOrigins[%d] %s", i, reason))
 		}
 		if err := co.protection.AddTrustedOrigin(o); err != nil {
-			panic("httpregistry: " + err.Error())
+			// invalidOrigin applies every check AddTrustedOrigin does.
+			panic(fmt.Sprintf("httpregistry: CrossOrigin.TrustedOrigins[%d] is not a valid origin", i))
 		}
 	}
 	if co.denied == nil {
@@ -83,6 +75,30 @@ func newCrossOrigin(c CrossOriginConfig) crossOrigin {
 		}
 	}
 	return co
+}
+
+// invalidOrigin says why o is not a valid trusted origin, or returns "".
+// A malformed origin may hold a password anywhere, even where url.Parse
+// sees a port or an opaque path, and the errors of url.Parse and
+// AddTrustedOrigin quote the value, so neither the value nor those errors
+// are ever reported.
+func invalidOrigin(o string) string {
+	u, err := url.Parse(o)
+	switch {
+	case err != nil:
+		return "is not a valid URL"
+	case u.Scheme == "":
+		return "has no scheme"
+	case u.User != nil:
+		// AddTrustedOrigin accepts user information, but a browser's
+		// Origin never carries it, so such an origin would never match.
+		return "has user information"
+	case u.Host == "":
+		return "has no host"
+	case u.Path != "" || u.RawPath != "" || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "":
+		return "has a path, query, or fragment"
+	}
+	return ""
 }
 
 // wrap rejects cross-origin requests to next as mode declares.

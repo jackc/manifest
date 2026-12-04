@@ -291,7 +291,9 @@ cookies; the inventory lists every such endpoint.
 `Config.CrossOrigin`, a `CrossOriginConfig`, applies to every protected
 endpoint. `TrustedOrigins` lists origins, such as
 `https://admin.example.com`, whose requests are accepted although
-cross-origin; an invalid origin, or one with user information, panics. `Denied` writes the response to a
+cross-origin; an invalid origin, or one with user information, panics. The
+panic names the origin by its position in the list and never quotes it, so a
+password in it stays out of startup logs. `Denied` writes the response to a
 rejected request; the default is a plain-text 403. Either way the
 rejection's reason is the request's log error. The body limit applies to
 `Denied` too. Global stages run before

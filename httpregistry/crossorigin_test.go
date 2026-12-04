@@ -105,14 +105,28 @@ func TestCrossOriginConfig(t *testing.T) {
 	require.Panics(t, func() {
 		httpregistry.New(compiler, httpregistry.Config{CrossOrigin: httpregistry.CrossOriginConfig{TrustedOrigins: []string{"https://admin.example/path"}}})
 	})
-	// A password in a rejected origin never reaches the panic message.
-	for o, want := range map[string]string{
-		"https://user@admin.example":             "httpregistry: trusted origin https://admin.example has user information",
-		"https://user:secret@admin.example":      "httpregistry: trusted origin https://admin.example has user information",
-		"https://user:secret@admin.example/path": "httpregistry: trusted origin https://admin.example has user information",
-		"https://user:secret@admin.example:bad":  `httpregistry: trusted origin 1: invalid port ":bad" after host`,
+	// A rejected origin is named by position, never quoted, so a password
+	// in it, well-formed or not, never reaches the panic message.
+	for o, reason := range map[string]string{
+		"https://user@admin.example":             "has user information",
+		"https://user:secret@admin.example":      "has user information",
+		"https://user:secret@admin.example/path": "has user information",
+		"https://user:secret@@admin.example":     "has user information",
+		"//user:secret@admin.example":            "has no scheme",
+		"https://user:secret":                    "is not a valid URL", // the password parses as a port
+		"https://user:secret@admin.example:bad":  "is not a valid URL",
+		"https://user:secret@ad min.example":     "is not a valid URL",
+		"https://user:secret@admin.example\x7f":  "is not a valid URL",
+		"user:secret@admin.example":              "has no host", // opaque
+		"https:user:secret@admin.example":        "has no host", // opaque
+		"admin.example":                          "has no scheme",
+		"https://":                               "has no host",
+		"https://admin.example/":                 "has a path, query, or fragment",
+		"https://admin.example?":                 "has a path, query, or fragment",
+		"https://admin.example?x=secret":         "has a path, query, or fragment",
+		"https://admin.example#secret":           "has a path, query, or fragment",
 	} {
-		require.PanicsWithValue(t, want, func() {
+		require.PanicsWithValue(t, "httpregistry: CrossOrigin.TrustedOrigins[1] "+reason, func() {
 			httpregistry.New(compiler, httpregistry.Config{CrossOrigin: httpregistry.CrossOriginConfig{TrustedOrigins: []string{"https://ok.example", o}}})
 		}, o)
 	}
