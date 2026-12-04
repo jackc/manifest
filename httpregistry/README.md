@@ -405,7 +405,9 @@ uncompressed responses.
 ### Security headers
 
 `SecurityHeaders` sets browser security headers on every response the
-registry sends: buffered or streamed, a 304, a recovered panic's response, a
+registry sends: buffered or streamed, an informational response such as
+103 Early Hints (a browser may start its preloads before the final response
+arrives), a 304, a recovered panic's response, a
 cross-origin rejection, and the unmatched handler's, `ServeMux`'s 404, 405, and
 redirects (which take `Config.Response`). A hijacked connection that writes
 its own response gets none. Each header is a field, so the inventory shows
@@ -415,12 +417,12 @@ every endpoint's effective headers by name:
 |---|---|---|
 | `ContentTypeOptions` | `X-Content-Type-Options` | `nosniff` |
 | `ContentSecurityPolicy` | `Content-Security-Policy` | any header value |
-| `ReferrerPolicy` | `Referrer-Policy` | comma-separated policy tokens |
+| `ReferrerPolicy` | `Referrer-Policy` | policy tokens separated by commas, spaces, and tabs |
 | `CrossOriginResourcePolicy` | `Cross-Origin-Resource-Policy` | `same-origin`, `same-site`, `cross-origin` |
 | `CrossOriginOpenerPolicy` | `Cross-Origin-Opener-Policy` | `same-origin`, `same-origin-allow-popups`, `noopener-allow-popups`, `unsafe-none` |
 | `FrameOptions` | `X-Frame-Options` | `DENY`, `SAMEORIGIN` |
 | `PermissionsPolicy` | `Permissions-Policy` | any header value |
-| `StrictTransportSecurity` | `Strict-Transport-Security` | a value with `max-age` |
+| `StrictTransportSecurity` | `Strict-Transport-Security` | `;`-separated directives, none repeated, with `max-age` a decimal number of seconds, quoted or not |
 
 "Any header value" is visible ASCII, spaces, and tabs, without leading or
 trailing whitespace. An invalid value panics, quoting it.

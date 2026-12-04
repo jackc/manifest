@@ -53,7 +53,10 @@ func (w *responseWriter) WriteHeader(code int) {
 	}
 	if code < 200 && code != http.StatusSwitchingProtocols {
 		// Informational responses go out at once and do not choose the
-		// status.
+		// status. They carry the current headers, so the security headers
+		// are fixed first: a browser may act on a 103's preload links
+		// before the final response arrives.
+		w.policy().SecurityHeaders.apply(w.Header())
 		w.ResponseWriter.WriteHeader(code)
 		return
 	}

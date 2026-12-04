@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
 	"testing"
 
 	"github.com/jackc/manifest/httpregistry"
@@ -188,20 +190,30 @@ func TestSecurityHeadersValidation(t *testing.T) {
 		return s
 	}
 	for s, msg := range map[httpregistry.SecurityHeaders]string{
-		{ContentTypeOptions: "nosniff"}:                                                "httpregistry: security headers require a mode",
-		{Mode: "sometimes", ContentTypeOptions: "nosniff"}:                             `httpregistry: unknown security mode "sometimes"`,
-		{Mode: httpregistry.SecurityFixed}:                                             "httpregistry: security mode fixed requires a header",
-		{Mode: httpregistry.SecurityHandler, FrameOptions: "DENY"}:                     "httpregistry: security mode handler takes no headers",
-		on(httpregistry.SecurityHeaders{ContentTypeOptions: "sniff"}):                  `httpregistry: invalid X-Content-Type-Options value "sniff"`,
-		on(httpregistry.SecurityHeaders{ContentSecurityPolicy: "default-src\r\nX: y"}): `httpregistry: invalid Content-Security-Policy value "default-src\r\nX: y"`,
-		on(httpregistry.SecurityHeaders{ContentSecurityPolicy: " default-src 'none'"}): `httpregistry: invalid Content-Security-Policy value " default-src 'none'"`,
-		on(httpregistry.SecurityHeaders{ReferrerPolicy: "never"}):                      `httpregistry: invalid Referrer-Policy value "never"`,
-		on(httpregistry.SecurityHeaders{ReferrerPolicy: "no-referrer,"}):               `httpregistry: invalid Referrer-Policy value "no-referrer,"`,
-		on(httpregistry.SecurityHeaders{CrossOriginResourcePolicy: "same"}):            `httpregistry: invalid Cross-Origin-Resource-Policy value "same"`,
-		on(httpregistry.SecurityHeaders{CrossOriginOpenerPolicy: "none"}):              `httpregistry: invalid Cross-Origin-Opener-Policy value "none"`,
-		on(httpregistry.SecurityHeaders{FrameOptions: "deny"}):                         `httpregistry: invalid X-Frame-Options value "deny"`,
-		on(httpregistry.SecurityHeaders{PermissionsPolicy: "camera=()\x00"}):           `httpregistry: invalid Permissions-Policy value "camera=()\x00"`,
-		on(httpregistry.SecurityHeaders{StrictTransportSecurity: "includeSubDomains"}): `httpregistry: invalid Strict-Transport-Security value "includeSubDomains"`,
+		{ContentTypeOptions: "nosniff"}:                                                          "httpregistry: security headers require a mode",
+		{Mode: "sometimes", ContentTypeOptions: "nosniff"}:                                       `httpregistry: unknown security mode "sometimes"`,
+		{Mode: httpregistry.SecurityFixed}:                                                       "httpregistry: security mode fixed requires a header",
+		{Mode: httpregistry.SecurityHandler, FrameOptions: "DENY"}:                               "httpregistry: security mode handler takes no headers",
+		on(httpregistry.SecurityHeaders{ContentTypeOptions: "sniff"}):                            `httpregistry: invalid X-Content-Type-Options value "sniff"`,
+		on(httpregistry.SecurityHeaders{ContentSecurityPolicy: "default-src\r\nX: y"}):           `httpregistry: invalid Content-Security-Policy value "default-src\r\nX: y"`,
+		on(httpregistry.SecurityHeaders{ContentSecurityPolicy: " default-src 'none'"}):           `httpregistry: invalid Content-Security-Policy value " default-src 'none'"`,
+		on(httpregistry.SecurityHeaders{ReferrerPolicy: "never"}):                                `httpregistry: invalid Referrer-Policy value "never"`,
+		on(httpregistry.SecurityHeaders{ReferrerPolicy: "no-referrer,"}):                         `httpregistry: invalid Referrer-Policy value "no-referrer,"`,
+		on(httpregistry.SecurityHeaders{CrossOriginResourcePolicy: "same"}):                      `httpregistry: invalid Cross-Origin-Resource-Policy value "same"`,
+		on(httpregistry.SecurityHeaders{CrossOriginOpenerPolicy: "none"}):                        `httpregistry: invalid Cross-Origin-Opener-Policy value "none"`,
+		on(httpregistry.SecurityHeaders{FrameOptions: "deny"}):                                   `httpregistry: invalid X-Frame-Options value "deny"`,
+		on(httpregistry.SecurityHeaders{PermissionsPolicy: "camera=()\x00"}):                     `httpregistry: invalid Permissions-Policy value "camera=()\x00"`,
+		on(httpregistry.SecurityHeaders{StrictTransportSecurity: "includeSubDomains"}):           `httpregistry: invalid Strict-Transport-Security value "includeSubDomains"`,
+		on(httpregistry.SecurityHeaders{ReferrerPolicy: "no-referrer,\nsame-origin"}):            `httpregistry: invalid Referrer-Policy value "no-referrer,\nsame-origin"`,
+		on(httpregistry.SecurityHeaders{ReferrerPolicy: "no-referrer,\u00a0origin"}):             `httpregistry: invalid Referrer-Policy value "no-referrer,\u00a0origin"`,
+		on(httpregistry.SecurityHeaders{StrictTransportSecurity: "max-age=1year"}):               `httpregistry: invalid Strict-Transport-Security value "max-age=1year"`,
+		on(httpregistry.SecurityHeaders{StrictTransportSecurity: "max-age"}):                     `httpregistry: invalid Strict-Transport-Security value "max-age"`,
+		on(httpregistry.SecurityHeaders{StrictTransportSecurity: "max-age="}):                    `httpregistry: invalid Strict-Transport-Security value "max-age="`,
+		on(httpregistry.SecurityHeaders{StrictTransportSecurity: `max-age="`}):                   `httpregistry: invalid Strict-Transport-Security value "max-age=\""`,
+		on(httpregistry.SecurityHeaders{StrictTransportSecurity: "max-age=-1"}):                  `httpregistry: invalid Strict-Transport-Security value "max-age=-1"`,
+		on(httpregistry.SecurityHeaders{StrictTransportSecurity: "max-age=1; Max-Age=2"}):        `httpregistry: invalid Strict-Transport-Security value "max-age=1; Max-Age=2"`,
+		on(httpregistry.SecurityHeaders{StrictTransportSecurity: "max-age=1; preload; preload"}): `httpregistry: invalid Strict-Transport-Security value "max-age=1; preload; preload"`,
+		on(httpregistry.SecurityHeaders{StrictTransportSecurity: "max-age=1; pre load"}):         `httpregistry: invalid Strict-Transport-Security value "max-age=1; pre load"`,
 	} {
 		policy := httpregistry.ResponsePolicy{SecurityHeaders: s}
 		require.PanicsWithValue(t, msg, func() {
@@ -209,4 +221,48 @@ func TestSecurityHeadersValidation(t *testing.T) {
 		})
 		require.PanicsWithValue(t, msg, func() { httpregistry.New(compiler, httpregistry.Config{Response: policy}) })
 	}
+}
+
+func TestSecurityHeadersValidValues(t *testing.T) {
+	for _, s := range []httpregistry.SecurityHeaders{
+		{StrictTransportSecurity: "max-age=0"},
+		{StrictTransportSecurity: `max-age="31536000"`},
+		{StrictTransportSecurity: "includeSubDomains;\tMAX-AGE = 63072000 ; preload;"},
+		{ReferrerPolicy: "no-referrer,\tstrict-origin-when-cross-origin"},
+	} {
+		s.Mode = httpregistry.SecurityFixed
+		require.NotPanics(t, func() {
+			httpregistry.New(compiler, httpregistry.Config{Response: httpregistry.ResponsePolicy{SecurityHeaders: s}})
+		}, "%+v", s)
+	}
+}
+
+func TestSecurityHeadersEarlyHints(t *testing.T) {
+	r := httpregistry.New(compiler, httpregistry.Config{})
+	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/", Metadata: metadata{Public: true}}, httpregistry.Custom(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Content-Security-Policy", "default-src *")
+		rw.Header().Set("Link", "</app.js>; rel=preload; as=script")
+		rw.WriteHeader(http.StatusEarlyHints)
+		_, _ = io.WriteString(rw, "done")
+	})))
+	srv := httptest.NewServer(r.Handler())
+	defer srv.Close()
+
+	var hints []http.Header
+	trace := &httptrace.ClientTrace{Got1xxResponse: func(code int, h textproto.MIMEHeader) error {
+		if code == http.StatusEarlyHints {
+			hints = append(hints, http.Header(h))
+		}
+		return nil
+	}}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(t.Context(), trace), "GET", srv.URL, nil)
+	require.NoError(t, err)
+	resp, err := srv.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, 200, resp.StatusCode)
+	require.Len(t, hints, 1)
+	require.Equal(t, apiHeaders, securityHeaders(t, hints[0]))
+	require.Equal(t, "</app.js>; rel=preload; as=script", hints[0].Get("Link"))
+	require.Equal(t, apiHeaders, securityHeaders(t, resp.Header))
 }

@@ -179,23 +179,59 @@ var referrerPolicies = oneOf("no-referrer", "no-referrer-when-downgrade", "origi
 	"same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url")
 
 func validReferrerPolicy(v string) bool {
+	if !validFieldValue(v) {
+		return false
+	}
 	for p := range strings.SplitSeq(v, ",") {
-		if !referrerPolicies(strings.TrimSpace(p)) {
+		if !referrerPolicies(strings.Trim(p, " \t")) {
 			return false
 		}
 	}
 	return true
 }
 
+// validHSTS accepts RFC 6797's directive list: directive names are tokens,
+// none repeated, and max-age appears with a decimal value, quoted or not.
+// Other directives' values are not checked, but may not contain ";".
 func validHSTS(v string) bool {
 	if !validFieldValue(v) {
 		return false
 	}
+	seen := map[string]bool{}
 	for d := range strings.SplitSeq(v, ";") {
-		name, _, _ := strings.Cut(strings.TrimSpace(d), "=")
-		if strings.EqualFold(strings.TrimSpace(name), "max-age") {
-			return true
+		d = strings.Trim(d, " \t")
+		if d == "" {
+			continue
+		}
+		name, value, hasValue := strings.Cut(d, "=")
+		name = strings.ToLower(strings.Trim(name, " \t"))
+		if !validToken(name) || seen[name] {
+			return false
+		}
+		seen[name] = true
+		if name == "max-age" {
+			value = strings.Trim(value, " \t")
+			if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+				value = value[1 : len(value)-1]
+			}
+			if !hasValue || value == "" || strings.Trim(value, "0123456789") != "" {
+				return false
+			}
 		}
 	}
-	return false
+	return seen["max-age"]
+}
+
+// validToken reports whether s is an RFC 9110 token.
+func validToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0) {
+			return false
+		}
+	}
+	return true
 }
