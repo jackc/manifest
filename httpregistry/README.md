@@ -222,6 +222,8 @@ prefix that covers the mapped range and more, such as `::/0`, panics.
 `ClientIP(ctx)` and `RequestRecord.ClientIP` are
 the zero `netip.Addr` when the peer is not an IP address, such as on a Unix
 socket. Only `X-Forwarded-For` is read; `Forwarded` and `X-Real-IP` are not.
+`ClientIP(ctx)` is always the full address; only `KeyClientIP` rate limits
+group IPv6 clients by network (see [Rate limits](#rate-limits)).
 
 The inventory reports the trusted networks, masked, as `client_ip`.
 
@@ -261,7 +263,7 @@ the concrete values. Invalid values panic.
 | `RequestPolicy.MaxBodyBytes` | 1 MiB |
 | `RequestPolicy.CrossOrigin` | `CrossOriginProtect` |
 | `RequestPolicy.Timeout` | 30 seconds |
-| `RequestPolicy.RateLimits` | `[DefaultRateLimit]`: 1200 a minute per client IP, bursts of 300 |
+| `RequestPolicy.RateLimits` | `[DefaultRateLimit]`: 1200 a minute per client IP (IPv6 per /64), bursts of 300 |
 | `ResponsePolicy.Buffer` | `Buffered` |
 | `ResponsePolicy.CacheControl` | `{Mode: CacheDefault, Value: "private, no-cache"}` |
 | `ResponsePolicy.ETag` | `ETagContent` |
@@ -401,7 +403,12 @@ A `RateLimit` is a token bucket: `Limit` requests refill each `Per`, a whole
 number of seconds, and `Burst` (zero means `Limit`) is the most admitted at
 once. `Name` is 1 to 64 characters from `[a-z0-9-]`. `Key` picks the bucket:
 
-- `KeyClientIP` uses `ClientIP(ctx)`, so set `Config.ClientIP` behind a proxy;
+- `KeyClientIP` uses `ClientIP(ctx)`, so set `Config.ClientIP` behind a proxy.
+  An IPv4 client, including an IPv4-mapped IPv6 one, is keyed by its address.
+  An IPv6 client is keyed by its network, such as `2001:db8:1:2::/64`,
+  because one subscriber usually holds a whole /64 and can switch addresses
+  within it freely. `RateLimitConfig.ClientIPv6Prefix` sets the prefix length,
+  32 to 128 (zero means 64); use 56 or 48 where ISPs delegate those;
 - `KeyGlobal` gives the limit a single bucket;
 - any other name is a `RateLimitKey` from `RateLimitConfig.Keys`, whose
   function returns the request's bucket, such as the signed-in user's ID.
@@ -720,8 +727,9 @@ and `cross_origin` reports `Config.CrossOrigin`'s trusted origins and whether
 such as `"30s"`, or `"none"` for `NoTimeout`; `RequestPolicy` decodes it
 back. `rate_limit` lists every limit endpoints may name, `DefaultRateLimit`
 included, with its key, limit, `per_seconds`, burst, `on_error`, and `store`
-(`memory` or `custom`); the names of `RateLimitConfig.Keys`; and whether
-`rejected` is `default` or `custom`. The schema version is 9.
+(`memory` or `custom`); the names of `RateLimitConfig.Keys`; whether
+`rejected` is `default` or `custom`, and `client_ipv6_prefix`, the prefix length
+by which `KeyClientIP` groups IPv6 clients. The schema version is 10.
 
 The registry establishes installed dispatch and wrapper construction. A binding
 establishes parameter mapping and its direct operation handle. Wrapper names,

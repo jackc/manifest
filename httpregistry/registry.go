@@ -425,7 +425,7 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		return strings.Compare(a.Method, b.Method)
 	})
 	inventory := Inventory[M]{
-		SchemaVersion:       9,
+		SchemaVersion:       10,
 		DefaultRequest:      r.cfg.Request.clone(),
 		DefaultResponse:     r.cfg.Response,
 		ResponseBufferBytes: r.cfg.ResponseBufferBytes,
@@ -434,7 +434,7 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		RequestID:           r.cfg.RequestID,
 		ClientIP:            ClientIPConfig{TrustedProxies: slices.Clone(r.cfg.ClientIP.TrustedProxies)},
 		CrossOrigin:         CrossOriginEntry{TrustedOrigins: slices.Clone(r.cross.entry.TrustedOrigins), Denied: r.cross.entry.Denied},
-		RateLimit:           RateLimitEntry{Limits: slices.Clone(r.limits.entry.Limits), Keys: slices.Clone(r.limits.entry.Keys), Rejected: r.limits.entry.Rejected},
+		RateLimit:           RateLimitEntry{Limits: slices.Clone(r.limits.entry.Limits), Keys: slices.Clone(r.limits.entry.Keys), ClientIPv6Prefix: r.limits.entry.ClientIPv6Prefix, Rejected: r.limits.entry.Rejected},
 		Endpoints:           entries,
 	}
 	if r.cfg.Log != nil {

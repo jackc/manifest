@@ -2,10 +2,12 @@ package httpregistry_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -51,6 +53,113 @@ func TestRateLimitByClientIP(t *testing.T) {
 
 	w = serve(h, requestFrom("POST", "/login", "192.0.2.2:1"))
 	require.Equal(t, 200, w.Code, "another client has its own bucket")
+}
+
+func TestRateLimitClientIPGroupsIPv6ByNetwork(t *testing.T) {
+	store := &bucketStore{}
+	limit := func(prefix int) http.Handler {
+		r := httpregistry.New(compiler, httpregistry.Config{
+			RateLimit: httpregistry.RateLimitConfig{
+				ClientIPv6Prefix: prefix,
+				Limits:           []httpregistry.RateLimit{{Name: "ip", Key: httpregistry.KeyClientIP, Limit: 2, Per: time.Minute, Store: store}},
+			},
+		})
+		r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/", Metadata: metadata{Public: true},
+			Request: httpregistry.RequestPolicy{RateLimits: []string{"ip"}}}, okHandler)
+		return r.Handler()
+	}
+
+	t.Run("one /64 shares a bucket", func(t *testing.T) {
+		h := limit(0)
+		require.Equal(t, 200, serve(h, requestFrom("GET", "/", "[2001:db8:1:2::1]:1")).Code)
+		require.Equal(t, 200, serve(h, requestFrom("GET", "/", "[2001:db8:1:2:aaaa:bbbb:cccc:dddd]:1")).Code)
+		require.Equal(t, 429, serve(h, requestFrom("GET", "/", "[2001:db8:1:2:ffff::9]:1")).Code, "another address in the /64 finds the bucket empty")
+		require.Equal(t, "ip:2001:db8:1:2::/64", store.last())
+		require.Equal(t, 200, serve(h, requestFrom("GET", "/", "[2001:db8:1:3::1]:1")).Code, "the neighboring /64 has its own bucket")
+		require.Equal(t, "ip:2001:db8:1:3::/64", store.last())
+	})
+
+	t.Run("IPv4 and IPv4-mapped are keyed by address", func(t *testing.T) {
+		h := limit(0)
+		require.Equal(t, 200, serve(h, requestFrom("GET", "/", "198.51.100.1:1")).Code)
+		require.Equal(t, "ip:198.51.100.1", store.last())
+		require.Equal(t, 200, serve(h, requestFrom("GET", "/", "[::ffff:198.51.100.1]:1")).Code)
+		require.Equal(t, "ip:198.51.100.1", store.last(), "a mapped address shares its IPv4 bucket")
+		require.Equal(t, 429, serve(h, requestFrom("GET", "/", "198.51.100.1:2")).Code)
+		require.Equal(t, 200, serve(h, requestFrom("GET", "/", "198.51.100.2:1")).Code, "a neighboring IPv4 address has its own bucket")
+	})
+
+	t.Run("no client IP is not metered", func(t *testing.T) {
+		h := limit(0)
+		before := store.count()
+		for range 3 {
+			require.Equal(t, 200, serve(h, requestFrom("GET", "/", "@")).Code)
+		}
+		require.Equal(t, before, store.count())
+	})
+
+	t.Run("configured prefix", func(t *testing.T) {
+		h := limit(48)
+		require.Equal(t, 200, serve(h, requestFrom("GET", "/", "[2001:db8:5:1::1]:1")).Code)
+		require.Equal(t, 200, serve(h, requestFrom("GET", "/", "[2001:db8:5:ffff::1]:1")).Code)
+		require.Equal(t, 429, serve(h, requestFrom("GET", "/", "[2001:db8:5:abcd::1]:1")).Code, "one /48 shares a bucket")
+		require.Equal(t, "ip:2001:db8:5::/48", store.last())
+		require.Equal(t, 200, serve(h, requestFrom("GET", "/", "[2001:db8:6::1]:1")).Code)
+
+		h = limit(128)
+		require.Equal(t, 200, serve(h, requestFrom("GET", "/", "[2001:db8:7::1]:1")).Code)
+		require.Equal(t, "ip:2001:db8:7::1/128", store.last())
+	})
+
+	t.Run("ClientIP keeps the full address", func(t *testing.T) {
+		var got netip.Addr
+		r := httpregistry.New(compiler, httpregistry.Config{})
+		r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/", Metadata: metadata{Public: true}},
+			httpregistry.Custom(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got = httpregistry.ClientIP(r.Context()) })))
+		require.Equal(t, 200, serve(r.Handler(), requestFrom("GET", "/", "[2001:db8:1:2::77]:1")).Code)
+		require.Equal(t, netip.MustParseAddr("2001:db8:1:2::77"), got)
+	})
+
+	t.Run("inventory", func(t *testing.T) {
+		r := httpregistry.New(compiler, httpregistry.Config{RateLimit: httpregistry.RateLimitConfig{ClientIPv6Prefix: 56}})
+		require.Equal(t, 56, r.Inventory().RateLimit.ClientIPv6Prefix)
+		data, err := json.Marshal(r.Inventory().RateLimit)
+		require.NoError(t, err)
+		require.Contains(t, string(data), `"client_ipv6_prefix":56`)
+	})
+}
+
+// bucketStore is a memory store that records the buckets it is asked for.
+type bucketStore struct {
+	mu      sync.Mutex
+	buckets []string
+	used    map[string]int
+}
+
+func (s *bucketStore) Allow(_ context.Context, bucket string, limit int, _ time.Duration, _ int) (time.Duration, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.used == nil {
+		s.used = map[string]int{}
+	}
+	s.buckets = append(s.buckets, bucket)
+	if s.used[bucket] >= limit {
+		return time.Minute, nil
+	}
+	s.used[bucket]++
+	return 0, nil
+}
+
+func (s *bucketStore) last() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buckets[len(s.buckets)-1]
+}
+
+func (s *bucketStore) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.buckets)
 }
 
 func TestRateLimitsShareBucketsByName(t *testing.T) {
@@ -129,8 +238,9 @@ func TestRateLimitDefaults(t *testing.T) {
 			Limits: []httpregistry.RateLimitDefinition{
 				{Name: "default", Key: "client-ip", Limit: 1200, PerSeconds: 60, Burst: 300, OnError: httpregistry.FailOpen, Store: "memory"},
 			},
-			Keys:     []string{},
-			Rejected: "default",
+			Keys:             []string{},
+			ClientIPv6Prefix: 64,
+			Rejected:         "default",
 		}, i.RateLimit)
 	})
 
@@ -278,7 +388,7 @@ func TestRateLimitStores(t *testing.T) {
 
 	require.Equal(t, 200, serve(h, requestFrom("GET", "/quota", "[2001:db8::1]:1")).Code)
 	require.NoError(t, rec.Err)
-	require.Equal(t, []string{"quota-ip:2001:db8::1", "quota"}, store.calls)
+	require.Equal(t, []string{"quota-ip:2001:db8::/64", "quota"}, store.calls)
 }
 
 func TestRateLimitConfigPanics(t *testing.T) {
@@ -312,6 +422,12 @@ func TestRateLimitConfigPanics(t *testing.T) {
 			`httpregistry: RateLimit.Keys[0] name "" must be 1 to 64 characters from [a-z0-9-]`},
 		{"key without function", httpregistry.Config{RateLimit: httpregistry.RateLimitConfig{Keys: []httpregistry.RateLimitKey{{Name: "user"}}}},
 			`httpregistry: rate limit key "user" has no function`},
+		{"IPv6 prefix too short", httpregistry.Config{RateLimit: httpregistry.RateLimitConfig{ClientIPv6Prefix: 31}},
+			`httpregistry: RateLimit.ClientIPv6Prefix 31 must be 32 to 128`},
+		{"IPv6 prefix too long", httpregistry.Config{RateLimit: httpregistry.RateLimitConfig{ClientIPv6Prefix: 129}},
+			`httpregistry: RateLimit.ClientIPv6Prefix 129 must be 32 to 128`},
+		{"negative IPv6 prefix", httpregistry.Config{RateLimit: httpregistry.RateLimitConfig{ClientIPv6Prefix: -1}},
+			`httpregistry: RateLimit.ClientIPv6Prefix -1 must be 32 to 128`},
 		{"unknown default", httpregistry.Config{Request: httpregistry.RequestPolicy{RateLimits: []string{"api"}}},
 			`httpregistry: unknown rate limit "api"`},
 		{"none with others", httpregistry.Config{Request: httpregistry.RequestPolicy{RateLimits: []string{"none", "default"}}},

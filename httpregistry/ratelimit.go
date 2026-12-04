@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,7 +18,7 @@ const (
 	// that no rate limit meters.
 	NoRateLimit = "none"
 	// DefaultRateLimit names the library's limit: 1200 requests a minute per
-	// client IP, with bursts of 300. It is the default for
+	// client, keyed by KeyClientIP, with bursts of 300. It is the default for
 	// RequestPolicy.RateLimits. A RateLimit in RateLimitConfig.Limits with
 	// this name replaces it.
 	DefaultRateLimit = "default"
@@ -25,8 +26,12 @@ const (
 
 // Rate limit keys the registry provides.
 const (
-	// KeyClientIP keys a limit by ClientIP. A request without a client IP,
-	// such as one over a Unix socket, is not metered by it.
+	// KeyClientIP keys a limit by ClientIP. An IPv4 client is keyed by its
+	// address. An IPv6 client is keyed by its network, the prefix of
+	// RateLimitConfig.ClientIPv6Prefix bits (default 64), since one client
+	// usually holds a whole /64 and can switch addresses within it. A request
+	// without a client IP, such as one over a Unix socket, is not metered by
+	// it.
 	KeyClientIP = "client-ip"
 	// KeyGlobal gives a limit one bucket that every request shares.
 	KeyGlobal = "global"
@@ -52,7 +57,8 @@ type RateLimitStore interface {
 	// burst requests and refills at limit requests per per. It returns zero
 	// to admit the request, otherwise how long until the bucket admits one.
 	// bucket is the limit's name, followed for keys other than KeyGlobal by
-	// ":" and the key's value.
+	// ":" and the key's value, such as "login:192.0.2.1" or
+	// "login:2001:db8:1:2::/64" for KeyClientIP.
 	Allow(ctx context.Context, bucket string, limit int, per time.Duration, burst int) (retryAfter time.Duration, err error)
 }
 
@@ -90,6 +96,12 @@ type RateLimitKey struct {
 type RateLimitConfig struct {
 	Limits []RateLimit
 	Keys   []RateLimitKey
+	// ClientIPv6Prefix is the prefix length, 32 to 128, by which KeyClientIP
+	// groups IPv6 clients into one bucket. Zero means 64, the network a
+	// single subscriber usually holds; an ISP that delegates /56 or /48
+	// networks calls for a shorter prefix. ClientIP still returns the full
+	// address.
+	ClientIPv6Prefix int
 	// Rejected writes the response to a request a limit rejects, after the
 	// registry sets Retry-After. Nil writes a plain-text 429. If it writes
 	// nothing, the status is 429.
@@ -103,6 +115,9 @@ type RateLimitEntry struct {
 	Limits []RateLimitDefinition `json:"limits"`
 	// Keys are the RateLimitKey names, sorted.
 	Keys []string `json:"keys"`
+	// ClientIPv6Prefix is the prefix length by which KeyClientIP groups IPv6
+	// clients. IPv4 clients are keyed by address.
+	ClientIPv6Prefix int `json:"client_ipv6_prefix"`
 	// Rejected is "default" for the plain-text 429, "custom" for
 	// RateLimitConfig.Rejected.
 	Rejected string `json:"rejected"`
@@ -135,19 +150,21 @@ type rateLimit struct {
 }
 
 func newRateLimits(c RateLimitConfig) rateLimits {
+	v6Bits := c.ClientIPv6Prefix
+	if v6Bits == 0 {
+		v6Bits = 64
+	}
+	if v6Bits < 32 || v6Bits > 128 {
+		panic(fmt.Sprintf("httpregistry: RateLimit.ClientIPv6Prefix %d must be 32 to 128", c.ClientIPv6Prefix))
+	}
 	keys := map[string]func(*http.Request) string{
-		KeyClientIP: func(r *http.Request) string {
-			if ip := ClientIP(r.Context()); ip.IsValid() {
-				return ip.String()
-			}
-			return ""
-		},
-		KeyGlobal: nil,
+		KeyClientIP: func(r *http.Request) string { return clientIPKey(ClientIP(r.Context()), v6Bits) },
+		KeyGlobal:   nil,
 	}
 	rl := rateLimits{
 		limits:   map[string]rateLimit{},
 		rejected: c.Rejected,
-		entry:    RateLimitEntry{Limits: []RateLimitDefinition{}, Keys: []string{}, Rejected: "custom"},
+		entry:    RateLimitEntry{Limits: []RateLimitDefinition{}, Keys: []string{}, ClientIPv6Prefix: v6Bits, Rejected: "custom"},
 	}
 	for i, k := range c.Keys {
 		if !validRateLimitName(k.Name) {
@@ -229,6 +246,20 @@ func newRateLimits(c RateLimitConfig) rateLimits {
 		}
 	}
 	return rl
+}
+
+// clientIPKey returns ip's KeyClientIP bucket: an IPv4 address as is, an
+// IPv6 address as its network of v6Bits, and "" for no address.
+func clientIPKey(ip netip.Addr, v6Bits int) string {
+	ip = ip.Unmap()
+	switch {
+	case !ip.IsValid():
+		return ""
+	case ip.Is4():
+		return ip.String()
+	}
+	p, _ := ip.WithZone("").Prefix(v6Bits)
+	return p.String()
 }
 
 func validRateLimitName(s string) bool {
