@@ -1,0 +1,337 @@
+package httpregistry_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/manifest/httpregistry"
+	"github.com/stretchr/testify/require"
+)
+
+// timeoutRegistry registers h at GET and POST /{rest...} with the given
+// request and response policies.
+func timeoutRegistry(cfg httpregistry.Config, req httpregistry.RequestPolicy, resp httpregistry.ResponsePolicy, h http.HandlerFunc) http.Handler {
+	r := httpregistry.New(compiler, cfg)
+	for _, m := range []string{"GET", "POST"} {
+		r.Handle(httpregistry.Spec[metadata]{Method: m, Path: "/{rest...}", Metadata: metadata{Public: true}, Request: req, Response: resp}, httpregistry.Custom(h))
+	}
+	return r.Handler()
+}
+
+func TestTimeoutDeclarations(t *testing.T) {
+	unmatched := &httpregistry.Unmatched{Name: "unmatched", Handle: func(http.ResponseWriter, *http.Request, []string) {}}
+	r := httpregistry.New(compiler, httpregistry.Config{Unmatched: unmatched})
+	ok := httpregistry.Custom(http.NotFoundHandler())
+	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/default"}, ok)
+	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/short", Request: httpregistry.RequestPolicy{Timeout: 250 * time.Millisecond}}, ok)
+	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/events", Request: httpregistry.RequestPolicy{Timeout: httpregistry.NoTimeout}}, ok)
+	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/off", When: &httpregistry.Condition{Name: "off"}, Request: httpregistry.RequestPolicy{Timeout: time.Minute}}, ok)
+	inv := r.Inventory()
+	got := map[string]time.Duration{}
+	for _, e := range inv.Endpoints {
+		got[e.Path] = e.Request.Timeout
+	}
+	require.Equal(t, map[string]time.Duration{"/default": 30 * time.Second, "/short": 250 * time.Millisecond, "/events": httpregistry.NoTimeout, "/off": time.Minute}, got)
+	require.Equal(t, 30*time.Second, inv.DefaultRequest.Timeout)
+	require.Equal(t, 30*time.Second, inv.Unmatched.Request.Timeout)
+
+	data, err := json.Marshal(inv)
+	require.NoError(t, err)
+	require.Contains(t, string(data), `"default_request":{"max_body_bytes":1048576,"cross_origin":"protect","timeout":"30s"}`)
+	require.Contains(t, string(data), `"timeout":"250ms"`)
+	require.Contains(t, string(data), `"timeout":"none"`)
+	require.Contains(t, string(data), `"timeout":"1m0s"`)
+
+	// A registry default flows to endpoints and the unmatched handler.
+	r = httpregistry.New(compiler, httpregistry.Config{Unmatched: unmatched, Request: httpregistry.RequestPolicy{Timeout: httpregistry.NoTimeout}})
+	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a"}, ok)
+	inv = r.Inventory()
+	require.Equal(t, httpregistry.NoTimeout, inv.DefaultRequest.Timeout)
+	require.Equal(t, httpregistry.NoTimeout, inv.Unmatched.Request.Timeout)
+	require.Equal(t, httpregistry.NoTimeout, inv.Endpoints[0].Request.Timeout)
+
+	const invalid = "httpregistry: request timeout must be positive or NoTimeout"
+	require.PanicsWithValue(t, invalid, func() {
+		httpregistry.New(compiler, httpregistry.Config{Request: httpregistry.RequestPolicy{Timeout: -2}})
+	})
+	require.PanicsWithValue(t, invalid, func() {
+		r := httpregistry.New(compiler, httpregistry.Config{})
+		r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a", Request: httpregistry.RequestPolicy{Timeout: -time.Second}}, ok)
+	})
+}
+
+func TestTimeoutSetsContextDeadlineFromArrival(t *testing.T) {
+	var stageStart time.Time
+	cfg := httpregistry.Config{Stages: []httpregistry.Stage{{Name: "slow", Wrap: func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			stageStart = time.Now()
+			_, ok := r.Context().Deadline()
+			require.False(t, ok, "global stages run before an endpoint is entered")
+			next.ServeHTTP(w, r)
+		})
+	}}}}
+	var deadline time.Time
+	var hasDeadline bool
+	h := timeoutRegistry(cfg, httpregistry.RequestPolicy{Timeout: time.Second}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+		deadline, hasDeadline = r.Context().Deadline()
+	})
+	// A recorder cannot set connection deadlines; the context's applies.
+	require.Equal(t, 200, request(h, "GET", "/x", "").Code)
+	require.True(t, hasDeadline)
+	require.False(t, deadline.After(stageStart.Add(time.Second)), "counted from arrival, before the stages ran")
+	require.True(t, deadline.After(stageStart.Add(900*time.Millisecond)))
+
+	h = timeoutRegistry(cfg, httpregistry.RequestPolicy{Timeout: httpregistry.NoTimeout}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+		_, hasDeadline = r.Context().Deadline()
+	})
+	require.Equal(t, 200, request(h, "GET", "/x", "").Code)
+	require.False(t, hasDeadline)
+}
+
+func TestTimedOutHandlerThatWroteNothingGets503(t *testing.T) {
+	cfg, out := slogConfig(slog.LevelInfo)
+	var ctxErr error
+	h := timeoutRegistry(cfg, httpregistry.RequestPolicy{Timeout: 20 * time.Millisecond}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Set-Cookie", "half=done")
+		<-r.Context().Done()
+		ctxErr = r.Context().Err()
+	})
+	w := request(h, "GET", "/x", "")
+	require.ErrorIs(t, ctxErr, context.DeadlineExceeded)
+	require.Equal(t, 503, w.Code)
+	require.Equal(t, "Service Unavailable\n", w.Body.String())
+	require.Empty(t, w.Header().Get("Set-Cookie"), "headers from the unfinished handler are dropped")
+	require.NotEmpty(t, w.Header().Get(httpregistry.RequestIDHeader))
+	rec := out.one(t)
+	require.Equal(t, "ERROR", rec["level"])
+	require.EqualValues(t, 503, rec["http.response.status_code"])
+	require.Equal(t, true, rec["http.request.timed_out"])
+	require.NotContains(t, rec, "http.request.canceled")
+}
+
+func TestTimedOutResponseTheHandlerWroteStands(t *testing.T) {
+	cfg, out := slogConfig(slog.LevelInfo)
+	h := timeoutRegistry(cfg, httpregistry.RequestPolicy{Timeout: 20 * time.Millisecond}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+		w.WriteHeader(201)
+		_, _ = io.WriteString(w, "created")
+	})
+	w := request(h, "POST", "/x", "")
+	require.Equal(t, 201, w.Code)
+	require.Equal(t, "created", w.Body.String())
+	rec := out.one(t)
+	require.Equal(t, "WARN", rec["level"], "a late success is still worth a look")
+	require.Equal(t, true, rec["http.request.timed_out"])
+}
+
+func TestHandlerThatWritesNothingBeforeItsDeadlineIs200(t *testing.T) {
+	var cfg httpregistry.Config
+	rec := capture(&cfg)
+	h := timeoutRegistry(cfg, httpregistry.RequestPolicy{Timeout: time.Second}, httpregistry.ResponsePolicy{}, func(http.ResponseWriter, *http.Request) {})
+	require.Equal(t, 200, request(h, "GET", "/x", "").Code)
+	require.False(t, rec.TimedOut)
+}
+
+func TestCustomTimedOut(t *testing.T) {
+	var cfg httpregistry.Config
+	rec := capture(&cfg)
+	cfg.TimedOut = func(w http.ResponseWriter, r *http.Request) {
+		require.NotEmpty(t, httpregistry.RequestID(r.Context()))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(504)
+		_, _ = io.WriteString(w, `{"error":"timeout"}`)
+	}
+	wait := func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
+	w := request(timeoutRegistry(cfg, httpregistry.RequestPolicy{Timeout: 10 * time.Millisecond}, httpregistry.ResponsePolicy{}, wait), "GET", "/x", "")
+	require.Equal(t, 504, w.Code)
+	require.Equal(t, `{"error":"timeout"}`, w.Body.String())
+	require.True(t, rec.TimedOut)
+	require.Equal(t, 504, rec.Status)
+
+	cfg.TimedOut = func(http.ResponseWriter, *http.Request) {}
+	w = request(timeoutRegistry(cfg, httpregistry.RequestPolicy{Timeout: 10 * time.Millisecond}, httpregistry.ResponsePolicy{}, wait), "GET", "/x", "")
+	require.Equal(t, 503, w.Code, "a TimedOut that writes nothing still answers 503")
+}
+
+func TestTimedOutPanicIsRecovered(t *testing.T) {
+	var cfg httpregistry.Config
+	rec := capture(&cfg)
+	h := timeoutRegistry(cfg, httpregistry.RequestPolicy{Timeout: 10 * time.Millisecond}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+		panic("late")
+	})
+	require.Equal(t, 500, request(h, "GET", "/x", "").Code)
+	require.True(t, rec.TimedOut)
+	require.Equal(t, "late", rec.Panic)
+}
+
+func TestUnmatchedHandlerHasItsTimeout(t *testing.T) {
+	var cfg httpregistry.Config
+	rec := capture(&cfg)
+	cfg.Unmatched = &httpregistry.Unmatched{
+		Name:    "unmatched",
+		Request: httpregistry.RequestPolicy{Timeout: 10 * time.Millisecond},
+		Handle:  func(w http.ResponseWriter, r *http.Request, _ []string) { <-r.Context().Done() },
+	}
+	r := httpregistry.New(compiler, cfg)
+	require.Equal(t, 503, request(r.Handler(), "GET", "/nowhere", "").Code)
+	require.True(t, rec.TimedOut)
+}
+
+// The tests below need a real connection, since a recorder cannot set
+// deadlines.
+
+func TestTimeoutReachesClientAfterReadDeadline(t *testing.T) {
+	cfg, out := slogConfig(slog.LevelInfo)
+	done := make(chan struct{})
+	srv := httptest.NewServer(signalDone(timeoutRegistry(cfg, httpregistry.RequestPolicy{Timeout: 200 * time.Millisecond}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+		require.ErrorIs(t, r.Context().Err(), context.DeadlineExceeded, "the context's deadline wins the race with the read deadline")
+		// Past the read deadline (deadline + 100ms), which cancels the
+		// connection's context, but before the write deadline (deadline +
+		// 200ms).
+		time.Sleep(150 * time.Millisecond)
+	}), done))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, 503, resp.StatusCode)
+	require.Equal(t, "Service Unavailable\n", string(body))
+	<-done
+	rec := out.one(t)
+	require.Equal(t, true, rec["http.request.timed_out"])
+	require.NotContains(t, rec, "http.request.canceled", "the timeout's read deadline is not a cancellation")
+}
+
+func TestTimeoutCutsOffSlowRequestBody(t *testing.T) {
+	var cfg httpregistry.Config
+	rec := capture(&cfg)
+	done := make(chan struct{})
+	var readErr error
+	var readFor time.Duration
+	srv := httptest.NewServer(signalDone(timeoutRegistry(cfg, httpregistry.RequestPolicy{Timeout: 100 * time.Millisecond}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		_, readErr = io.ReadAll(r.Body)
+		readFor = time.Since(start)
+		http.Error(w, "slow body", http.StatusRequestTimeout)
+	}), done))
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	// Send part of a declared body, then stall.
+	_, err = io.WriteString(conn, "POST /upload HTTP/1.1\r\nHost: test\r\nContent-Length: 100\r\n\r\npartial")
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusRequestTimeout, resp.StatusCode, "the response is written after the read deadline")
+	<-done
+	var netErr net.Error
+	require.ErrorAs(t, readErr, &netErr)
+	require.True(t, netErr.Timeout())
+	require.Less(t, readFor, time.Second)
+	require.True(t, rec.TimedOut)
+}
+
+func TestNoTimeoutOverridesServerWriteTimeout(t *testing.T) {
+	srv := httptest.NewUnstartedServer(timeoutRegistry(httpregistry.Config{}, httpregistry.RequestPolicy{Timeout: httpregistry.NoTimeout}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+		_, _ = io.WriteString(w, "late but allowed")
+	}))
+	srv.Config.WriteTimeout = 50 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, "late but allowed", string(body))
+}
+
+func TestStreamingWritesFailAfterTheWriteDeadline(t *testing.T) {
+	done := make(chan struct{})
+	var early, late error
+	srv := httptest.NewServer(signalDone(timeoutRegistry(httpregistry.Config{}, httpregistry.RequestPolicy{Timeout: 100 * time.Millisecond}, httpregistry.ResponsePolicy{Buffer: httpregistry.Streaming}, func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		<-r.Context().Done()
+		// Writing may go on for a further Timeout after the deadline.
+		_, _ = io.WriteString(w, "on time\n")
+		early = rc.Flush()
+		time.Sleep(150 * time.Millisecond)
+		_, _ = io.WriteString(w, strings.Repeat("too late\n", 1<<16))
+		late = rc.Flush()
+	}), done))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL)
+	require.NoError(t, err)
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, "on time\n", line)
+	<-done
+	_ = resp.Body.Close()
+	require.NoError(t, early)
+	var netErr net.Error
+	require.ErrorAs(t, late, &netErr)
+	require.True(t, netErr.Timeout())
+}
+
+func TestDeadlinesDoNotOutliveTheRequest(t *testing.T) {
+	h := timeoutRegistry(httpregistry.Config{}, httpregistry.RequestPolicy{Timeout: 50 * time.Millisecond}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	get := func() bool {
+		var reused bool
+		ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused }})
+		req, err := http.NewRequestWithContext(ctx, "GET", srv.URL, nil)
+		require.NoError(t, err)
+		resp, err := srv.Client().Do(req)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, "ok", string(body))
+		return reused
+	}
+	get()
+	// Past the first request's read and write deadlines.
+	time.Sleep(200 * time.Millisecond)
+	require.True(t, get(), "the idle connection is reused and serves the next request")
+}
+
+func TestTimeoutWithoutDeadlineSupport(t *testing.T) {
+	// A writer that hides ResponseController's methods: the context's
+	// deadline still applies.
+	var ctxErr error
+	h := timeoutRegistry(httpregistry.Config{}, httpregistry.RequestPolicy{Timeout: 10 * time.Millisecond}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+		ctxErr = r.Context().Err()
+	})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(struct{ http.ResponseWriter }{w}, httptest.NewRequest("GET", "/x", nil))
+	require.True(t, errors.Is(ctxErr, context.DeadlineExceeded))
+	require.Equal(t, 503, w.Code)
+}

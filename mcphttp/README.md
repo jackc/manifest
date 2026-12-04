@@ -79,7 +79,9 @@ arriving on a loopback address with another `Host`, which is how a trusted
 reverse proxy forwards public requests. Use these options only behind such a
 proxy, whose host routing defends against DNS rebinding, and behind
 `RequireBearer`, whose Origin check refuses cross-origin browser requests.
-Adjust the returned value for tools that stream progress notifications.
+Adjust the returned value for tools that stream progress notifications, and
+declare the endpoint `httpregistry.Streaming` with a `Timeout` long enough
+for the stream, or `httpregistry.NoTimeout`.
 
 ## Evidence and boundaries
 

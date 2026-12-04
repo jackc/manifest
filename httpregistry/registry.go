@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Stage couples an installed wrapper to its name. The name is a declaration,
@@ -65,7 +66,10 @@ type Inventory[M any] struct {
 	RequestLog string `json:"request_log,omitempty"`
 	// Recovered is "default" for the plain-text 500, "custom" for
 	// Config.Recovered.
-	Recovered   string           `json:"recovered"`
+	Recovered string `json:"recovered"`
+	// TimedOut is "default" for the plain-text 503, "custom" for
+	// Config.TimedOut.
+	TimedOut    string           `json:"timed_out"`
 	RequestID   RequestIDConfig  `json:"request_id"`
 	ClientIP    ClientIPConfig   `json:"client_ip"`
 	CrossOrigin CrossOriginEntry `json:"cross_origin"`
@@ -90,6 +94,10 @@ type Config struct {
 	// response starts. Nil writes a plain-text 500. If it writes nothing,
 	// the status is 500.
 	Recovered func(w http.ResponseWriter, r *http.Request)
+	// TimedOut writes the response when a handler returns after its
+	// RequestPolicy.Timeout has passed without having written anything.
+	// Nil writes a plain-text 503. If it writes nothing, the status is 503.
+	TimedOut func(w http.ResponseWriter, r *http.Request)
 	// RequestID configures the ID assigned to every request.
 	RequestID RequestIDConfig
 	// ClientIP decides which address is the client's: see ClientIP.
@@ -99,9 +107,10 @@ type Config struct {
 	CrossOrigin CrossOriginConfig
 	// Request and Response are the defaults for every endpoint and the
 	// unmatched handler. Zero fields take the library's defaults: a 1 MiB
-	// request body limit, cross-origin protection, buffered responses,
-	// Cache-Control "private, no-cache" unless the handler sets its own, and
-	// fixed API security headers (see SecurityHeaders).
+	// request body limit, cross-origin protection, a 30-second timeout,
+	// buffered responses, Cache-Control "private, no-cache" unless the
+	// handler sets its own, and fixed API security headers (see
+	// SecurityHeaders).
 	Request  RequestPolicy
 	Response ResponsePolicy
 	// ResponseBufferBytes is the most a buffered response holds before it
@@ -335,20 +344,28 @@ func MatchedPath(r *http.Request) string {
 // endpoint applies the registry's request handling for a matched route
 // around next, the endpoint's stages and handler.
 func (r *Registry[M]) endpoint(path string, req RequestPolicy, resp ResponsePolicy, next http.Handler) http.Handler {
-	return enter(path, resp, limitBody(req.MaxBodyBytes, r.cross.wrap(req.CrossOrigin, next)))
+	return enter(path, req.Timeout, resp, limitBody(req.MaxBodyBytes, r.cross.wrap(req.CrossOrigin, next)))
 }
 
 // enter records the endpoint's route and response policy before its stages
-// run, so a request they refuse still names its route and gets its policy.
-// The unmatched handler enters with an empty route.
-func enter(path string, policy ResponsePolicy, next http.Handler) http.Handler {
+// run, so a request they refuse still names its route and gets its policy,
+// and applies the endpoint's timeout to the connection and the request's
+// context. The unmatched handler enters with an empty route.
+func enter(path string, timeout time.Duration, policy ResponsePolicy, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if st := stateOf(r.Context()); st != nil {
-			st.mu.Lock()
-			st.matched = path
-			st.policy = policy
-			st.mu.Unlock()
+		st := stateOf(r.Context())
+		if st == nil {
+			next.ServeHTTP(w, r)
+			return
 		}
+		deadline := st.connDeadlines(timeout)
+		st.mu.Lock()
+		st.matched = path
+		st.policy = policy
+		st.deadline = deadline
+		st.mu.Unlock()
+		r, cancel := withDeadline(r, deadline)
+		defer cancel()
 		next.ServeHTTP(w, r)
 	})
 }
@@ -397,11 +414,12 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		return strings.Compare(a.Method, b.Method)
 	})
 	inventory := Inventory[M]{
-		SchemaVersion:       7,
+		SchemaVersion:       8,
 		DefaultRequest:      r.cfg.Request,
 		DefaultResponse:     r.cfg.Response,
 		ResponseBufferBytes: r.cfg.ResponseBufferBytes,
 		Recovered:           "default",
+		TimedOut:            "default",
 		RequestID:           r.cfg.RequestID,
 		ClientIP:            ClientIPConfig{TrustedProxies: slices.Clone(r.cfg.ClientIP.TrustedProxies)},
 		CrossOrigin:         CrossOriginEntry{TrustedOrigins: slices.Clone(r.cross.entry.TrustedOrigins), Denied: r.cross.entry.Denied},
@@ -412,6 +430,9 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 	}
 	if r.cfg.Recovered != nil {
 		inventory.Recovered = "custom"
+	}
+	if r.cfg.TimedOut != nil {
+		inventory.TimedOut = "custom"
 	}
 	if u := r.cfg.Unmatched; u != nil {
 		inventory.Unmatched = &UnmatchedEntry{Name: u.Name, Stages: stageNames(r.cfg.Stages), Request: u.Request, Response: u.Response}

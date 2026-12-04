@@ -2,8 +2,10 @@ package httpregistry
 
 import (
 	"compress/gzip"
+	"encoding/json/v2"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 // NoBodyLimit declares that a request body is not capped.
@@ -18,6 +20,26 @@ type RequestPolicy struct {
 	// CrossOrigin decides whether unsafe cross-origin browser requests are
 	// rejected before the endpoint's stages run.
 	CrossOrigin CrossOriginMode `json:"cross_origin"`
+	// Timeout bounds the request, counted from its arrival: a positive
+	// duration, or NoTimeout. Zero takes the default. At the deadline the
+	// request's context ends; reading the body fails shortly after, and the
+	// response must be written within a further Timeout. The inventory
+	// reports it as a string such as "30s", or "none".
+	Timeout time.Duration `json:"-"`
+}
+
+// MarshalJSON writes Timeout as a string, since encoding/json/v2 has no
+// default representation for a time.Duration.
+func (p RequestPolicy) MarshalJSON() ([]byte, error) {
+	type fields RequestPolicy
+	timeout := "none"
+	if p.Timeout != NoTimeout {
+		timeout = p.Timeout.String()
+	}
+	return json.Marshal(struct {
+		fields
+		Timeout string `json:"timeout"`
+	}{fields(p), timeout})
 }
 
 // BufferMode decides when a response is sent.
@@ -111,6 +133,7 @@ const (
 var defaultRequest = RequestPolicy{
 	MaxBodyBytes: defaultMaxBodyBytes,
 	CrossOrigin:  CrossOriginProtect,
+	Timeout:      defaultTimeout,
 }
 
 var defaultResponse = ResponsePolicy{
@@ -137,6 +160,12 @@ func resolveRequest(p, defaults RequestPolicy) RequestPolicy {
 	case CrossOriginProtect, CrossOriginAllow:
 	default:
 		panic(fmt.Sprintf("httpregistry: unknown cross-origin mode %q", p.CrossOrigin))
+	}
+	switch {
+	case p.Timeout == 0:
+		p.Timeout = defaults.Timeout
+	case p.Timeout < 0 && p.Timeout != NoTimeout:
+		panic("httpregistry: request timeout must be positive or NoTimeout")
 	}
 	return p
 }

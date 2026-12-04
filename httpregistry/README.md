@@ -12,7 +12,8 @@ of Manifest and imports neither application code nor the `action` package. It ca
   per-request record. `response.go` is the response writer it installs, and
   `slog.go` is `SlogLog`, the ready-made record writer. `clientip.go`
   determines the client's address, `crossorigin.go` rejects cross-origin
-  requests, and `security.go` holds the security header policy.
+  requests, `security.go` holds the security header policy, and
+  `timeout.go` sets request deadlines.
 - `binding.go` defines the public binding types. `Bind` assembles the endpoint;
   `operationHandler` decodes parameters, invokes the typed operation, and writes
   its response. These are the only binding functions with generic type parameters.
@@ -112,7 +113,8 @@ stages run, whatever the configuration. It:
    the response policy says (see [Request and response policies](#request-and-response-policies));
 4. recovers panics from global stages, endpoint stages, handlers, and the
    unmatched handler;
-5. passes a `RequestRecord` to `Config.Log`, if set, once the request finishes.
+5. sets the request's deadlines (see [Timeouts](#timeouts));
+6. passes a `RequestRecord` to `Config.Log`, if set, once the request finishes.
 
 ### The record
 
@@ -130,6 +132,7 @@ context and a `RequestRecord`:
 | `Duration` | from arrival until the record |
 | `Hijacked` | whether the handler hijacked the connection |
 | `Streamed` | whether the response was sent before the handler returned |
+| `TimedOut` | whether the handler returned after its endpoint's timeout had passed |
 | `Encoding`, `UncompressedBytes` | the `Content-Encoding` the registry applied (`gzip` or empty), and the body size before it |
 | `Panic`, `Stack` | the recovered value, and its stack for every panic except `http.ErrAbortHandler` |
 | `Err` | the last error passed to `SetLogError(ctx, err)` |
@@ -184,15 +187,16 @@ that writes one record per request:
 | `http.response.body.bytes` | body bytes written |
 | `event.duration` | nanoseconds |
 | `http.hijacked` | `true` when hijacked |
-| `http.request.canceled` | `true` when the request's context ended before the record |
+| `http.request.timed_out` | `true` when `TimedOut` |
+| `http.request.canceled` | `true` when the request's context ended before the record, and it did not time out |
 | `error.message`, `error.stack_trace` | for a panic |
 | `error` | from `SetLogError` |
 
 Attributes from `AddLogAttrs` follow. The names follow the Elastic Common
 Schema, as `go-chi/httplog`'s default schema does, so existing log queries keep
-working. The level is `ERROR` for a 5xx status or a panic, `INFO` for 429,
-`WARN` for another 4xx status or an `http.ErrAbortHandler` panic, and `INFO`
-otherwise. The logger's handler decides which levels are written, and a record
+working. The level is `ERROR` for a 5xx status or a panic, `WARN` for another
+response that timed out, `INFO` for 429, `WARN` for another 4xx status or an
+`http.ErrAbortHandler` panic, and `INFO` otherwise. The logger's handler decides which levels are written, and a record
 it would discard is not built.
 
 ### Client IP
@@ -253,6 +257,7 @@ the concrete values. Invalid values panic.
 |---|---|
 | `RequestPolicy.MaxBodyBytes` | 1 MiB |
 | `RequestPolicy.CrossOrigin` | `CrossOriginProtect` |
+| `RequestPolicy.Timeout` | 30 seconds |
 | `ResponsePolicy.Buffer` | `Buffered` |
 | `ResponsePolicy.CacheControl` | `{Mode: CacheDefault, Value: "private, no-cache"}` |
 | `ResponsePolicy.ETag` | `ETagContent` |
@@ -271,6 +276,54 @@ custom handlers, and bindings are all bounded; `NoBodyLimit` installs no
 wrapper. Global stages run before routing and are not bounded. Reading past
 the limit fails with `*http.MaxBytesError`; a handler that never reads the
 body is unaffected. A binding reports that error as an `InputError`.
+
+### Timeouts
+
+`Timeout` is a positive `time.Duration` or `NoTimeout`. It is counted from
+when the registry received the request, after `net/http` read its headers, so
+global stages spend from the same budget. When the endpoint is entered, the
+registry:
+
+- gives the request's context that deadline, so database queries and
+  outgoing calls made with it are canceled, and a handler that checks
+  `ctx.Err()` sees `context.DeadlineExceeded`;
+- sets the connection's read deadline a moment later (half the timeout, at
+  most a second), so a client that trickles the request body is cut off: a
+  body read then fails with a timeout `net.Error`, which a binding reports
+  as an `InputError`. The gap lets the context's deadline arrive first,
+  since `net/http` cancels the request's context when a read fails;
+- sets the connection's write deadline a further `Timeout` after the
+  deadline, so a buffered response written when the handler returns, and a
+  handler that answers at its deadline, still reach the client, while a
+  client that stops reading is cut off too.
+
+The registry does not run the handler on another goroutine or answer while it
+runs, as `http.TimeoutHandler` does: the handler owns the response until it
+returns. If it returns after its deadline having written nothing,
+`Config.TimedOut` writes the response; the default is a plain-text 503. As
+for a panic, the response headers are reset first, keeping `X-Request-Id`, and
+if `TimedOut` writes nothing the status is 503. A response the handler did
+write stands, since its work may have finished: an error writer that should
+answer a timeout differently checks for `context.DeadlineExceeded` itself.
+Either way the record's `TimedOut` is set.
+
+Before routing, the registry sets the connection's deadlines from
+`Config.Request.Timeout`, so requests no endpoint enters, such as `ServeMux`'s
+redirects, are bounded too; their context has no deadline. Entering an
+endpoint replaces them. `NoTimeout` clears them and sets no context deadline:
+declare it for event streams, long uploads and downloads, and handlers that
+hijack the connection, which otherwise keeps the deadlines set before the
+hijack.
+
+The registry sets the connection's read and write deadlines for every
+request, replacing `http.Server`'s `ReadTimeout` and `WriteTimeout`, so one
+server serves short requests and long streams alike. `ReadHeaderTimeout` and
+`IdleTimeout` still apply, and behind a proxy that streams request bodies,
+such as Caddy, the endpoint's `Timeout` is what bounds a slow client. A
+writer that cannot set deadlines, such as `httptest.ResponseRecorder`,
+returns `http.ErrNotSupported`, and only the context's deadline applies.
+`net/http` clears the deadlines when the response is finished, so they do not
+reach the next request on the connection.
 
 ### Cross-origin protection
 
@@ -570,10 +623,11 @@ resolved `request` and `response` policies. When an unmatched handler is set,
 `unmatched` gives its name, stages, and policies. At the top level,
 `default_request`, `default_response`, and `response_buffer_bytes` report the
 resolved defaults, `request_log` names `Config.Log` (absent when there is
-none), `recovered` is `default` or `custom`, `request_id` reports
+none), `recovered` and `timed_out` are `default` or `custom`, `request_id` reports
 `Config.RequestID`, `client_ip` reports `Config.ClientIP`'s trusted proxies,
 and `cross_origin` reports `Config.CrossOrigin`'s trusted origins and whether
-`denied` is `default` or `custom`. The schema version is 6.
+`denied` is `default` or `custom`. A request policy's `timeout` is a string,
+such as `"30s"`, or `"none"` for `NoTimeout`. The schema version is 8.
 
 The registry establishes installed dispatch and wrapper construction. A binding
 establishes parameter mapping and its direct operation handle. Wrapper names,

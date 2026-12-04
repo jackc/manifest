@@ -13,8 +13,8 @@ Applications own their dependencies, metadata, and policy semantics.
   `Catalog` finds each call's dispatcher through its dependencies, so its
   actions bind to the HTTP and MCP registries without an application wrapper.
 - `github.com/jackc/manifest/httpregistry`: HTTP routing, metadata compilation,
-  per-endpoint request body limits and cross-origin protection, client IPs
-  behind trusted proxies, response buffering, Cache-Control, ETags, gzip, security headers, request IDs, panic recovery, per-request
+  per-endpoint request body limits, timeouts, and cross-origin protection,
+  client IPs behind trusted proxies, response buffering, Cache-Control, ETags, gzip, security headers, request IDs, panic recovery, per-request
   log records, typed operation bindings, and inventories
   derived from the same declarations that serve requests. Its security
   headers cover only responses the registry serves: an SPA whose HTML Caddy

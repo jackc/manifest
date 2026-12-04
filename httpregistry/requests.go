@@ -55,6 +55,9 @@ type RequestRecord struct {
 	// UncompressedBytes is the body size before Encoding; it equals Bytes
 	// when Encoding is "".
 	UncompressedBytes int64
+	// TimedOut is true when the handler returned after its endpoint's
+	// RequestPolicy.Timeout had passed.
+	TimedOut bool
 	// Panic is the recovered value, or nil. Stack is set for every panic
 	// except http.ErrAbortHandler.
 	Panic any
@@ -67,10 +70,13 @@ type RequestRecord struct {
 type requestKey struct{}
 
 type requestState struct {
+	start    time.Time
+	conn     *http.ResponseController // the server's writer, for deadlines
 	id       string
 	clientIP netip.Addr
 	matched  string
 	policy   ResponsePolicy // the entered endpoint's, or the registry default
+	deadline time.Time      // the entered endpoint's; zero for none
 	mu       sync.Mutex
 	attrs    []slog.Attr
 	err      error
@@ -121,6 +127,10 @@ func SetLogError(ctx context.Context, err error) error {
 // finished request.
 func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 	cfg := r.cfg
+	timedOutResponse := cfg.TimedOut
+	if timedOutResponse == nil {
+		timedOutResponse = defaultTimedOut
+	}
 	recovered := cfg.Recovered
 	if recovered == nil {
 		recovered = func(w http.ResponseWriter, _ *http.Request) {
@@ -142,14 +152,28 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 		// A recovered panic's response drops headers the handler set, such
 		// as a cookie from an operation that did not finish.
 		headers := w.Header().Clone()
-		st := &requestState{id: id, clientIP: cfg.ClientIP.clientIP(req), policy: cfg.Response}
+		st := &requestState{start: start, conn: http.NewResponseController(w), id: id, clientIP: cfg.ClientIP.clientIP(req), policy: cfg.Response}
+		// The default timeout covers requests no endpoint enters, such as
+		// ServeMux's redirects; entering an endpoint replaces it.
+		st.connDeadlines(cfg.Request.Timeout)
 		ctx := context.WithValue(req.Context(), requestKey{}, st)
 		rw := &responseWriter{ResponseWriter: w, req: req, st: st, limit: cfg.ResponseBufferBytes}
 
 		defer func() {
 			p := recover()
+			timedOut := st.timedOut()
 			var stack []byte
 			abort := false
+			if p == nil && timedOut && rw.status == 0 && !rw.hijacked {
+				// The handler gave up at its deadline without answering.
+				// A response it did write stands, since the work may have
+				// finished.
+				resetHeaders(w.Header(), headers)
+				timedOutResponse(rw, req.WithContext(ctx))
+				if rw.status == 0 {
+					rw.WriteHeader(http.StatusServiceUnavailable)
+				}
+			}
 			if p == http.ErrAbortHandler {
 				abort = true
 			} else if p != nil {
@@ -159,9 +183,7 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 					// Nothing reached the client, so the partial response
 					// is replaced by a complete error response.
 					rw.discard()
-					h := w.Header()
-					clear(h)
-					maps.Copy(h, headers)
+					resetHeaders(w.Header(), headers)
 					recovered(rw, req.WithContext(ctx))
 					if rw.status == 0 {
 						rw.WriteHeader(http.StatusInternalServerError)
@@ -188,6 +210,7 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 				Duration:          time.Since(start),
 				Hijacked:          rw.hijacked,
 				Streamed:          rw.streamed,
+				TimedOut:          timedOut,
 				Encoding:          rw.encoding,
 				UncompressedBytes: rw.uncompressedBytes(),
 				Panic:             p,
@@ -215,6 +238,13 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 
 		next.ServeHTTP(rw, req.WithContext(ctx))
 	})
+}
+
+// resetHeaders drops headers a stage or handler set before an error response
+// replaces theirs, such as a cookie from an operation that did not finish.
+func resetHeaders(h, initial http.Header) {
+	clear(h)
+	maps.Copy(h, initial)
 }
 
 func validRequestID(id string) bool {

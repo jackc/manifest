@@ -437,9 +437,9 @@ func TestBodyLimits(t *testing.T) {
 	require.Equal(t, int64(mib), inv.DefaultRequest.MaxBodyBytes)
 	data, err := json.Marshal(inv)
 	require.NoError(t, err)
-	require.Contains(t, string(data), `"schema_version":7`)
-	require.Contains(t, string(data), `"request":{"max_body_bytes":8,"cross_origin":"protect"}`)
-	require.Contains(t, string(data), `"request":{"max_body_bytes":-1,"cross_origin":"protect"}`)
+	require.Contains(t, string(data), `"schema_version":8`)
+	require.Contains(t, string(data), `"request":{"max_body_bytes":8,"cross_origin":"protect","timeout":"30s"}`)
+	require.Contains(t, string(data), `"request":{"max_body_bytes":-1,"cross_origin":"protect","timeout":"30s"}`)
 }
 
 func TestRegistryBodyLimitDefault(t *testing.T) {

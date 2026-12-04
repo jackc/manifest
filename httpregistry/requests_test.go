@@ -438,15 +438,16 @@ func TestPanicAfterHijackAborts(t *testing.T) {
 func TestRequestConfigInventoryAndValidation(t *testing.T) {
 	data, err := json.Marshal(httpregistry.New(compiler, httpregistry.Config{}).Inventory())
 	require.NoError(t, err)
-	require.Contains(t, string(data), `"recovered":"default","request_id":{"trust_incoming":false},"client_ip":{"trusted_proxies":[]},"cross_origin":{"trusted_origins":[],"denied":"default"}`)
+	require.Contains(t, string(data), `"recovered":"default","timed_out":"default","request_id":{"trust_incoming":false},"client_ip":{"trusted_proxies":[]},"cross_origin":{"trusted_origins":[],"denied":"default"}`)
 	require.NotContains(t, string(data), "request_log")
 
 	cfg, _ := slogConfig(slog.LevelInfo)
 	cfg.Recovered = func(http.ResponseWriter, *http.Request) {}
+	cfg.TimedOut = func(http.ResponseWriter, *http.Request) {}
 	cfg.RequestID.TrustIncoming = true
 	data, err = json.Marshal(httpregistry.New(compiler, cfg).Inventory())
 	require.NoError(t, err)
-	require.Contains(t, string(data), `"request_log":"slog","recovered":"custom","request_id":{"trust_incoming":true}`)
+	require.Contains(t, string(data), `"request_log":"slog","recovered":"custom","timed_out":"custom","request_id":{"trust_incoming":true}`)
 
 	write := func(context.Context, httpregistry.RequestRecord) {}
 	require.PanicsWithValue(t, "httpregistry: request log name and function are required", func() {
