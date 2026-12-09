@@ -39,6 +39,10 @@ type Spec[M any] struct {
 	// values that apply.
 	Request  RequestPolicy  `json:"request"`
 	Response ResponsePolicy `json:"response"`
+	// SecretParams names placeholders whose values are credentials, such as
+	// a token in a feed URL. RequestRecord.Path, and so every request log,
+	// shows the placeholder instead of the value.
+	SecretParams []string `json:"secret_params,omitempty"`
 }
 
 type Description struct {
@@ -269,6 +273,8 @@ func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 		panic("httpregistry: missing endpoint")
 	}
 	params := pathParams(spec.Path)
+	spec.SecretParams = slices.Clone(spec.SecretParams)
+	secrets := newSecretPath(spec.Path, params, spec.SecretParams)
 	if !validMethod(spec.Method) {
 		panic("httpregistry: unsupported HTTP method")
 	}
@@ -309,7 +315,7 @@ func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 		}
 		// declared accepted the pattern alongside every other declaration,
 		// and mux holds a subset of them, so this cannot fail.
-		r.mux.Handle(pattern, r.endpoint(spec.Path, spec.Request, spec.Response, wrap(r.limits.wrap(spec.Request.RateLimits, handler), stages)))
+		r.mux.Handle(pattern, r.endpoint(spec.Path, secrets, spec.Request, spec.Response, wrap(r.limits.wrap(spec.Request.RateLimits, handler), stages)))
 		r.patterns[pattern] = true
 	}
 	r.entries = append(r.entries, Entry[M]{
@@ -327,7 +333,7 @@ func (r *Registry[M]) Handler() http.Handler {
 			// A method-less "/" is less specific than every endpoint pattern,
 			// so it receives exactly the requests that would otherwise get
 			// ServeMux's 404 or 405.
-			r.mux.Handle("/", r.endpoint("", u.Request, u.Response, r.limits.wrap(u.Request.RateLimits, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			r.mux.Handle("/", r.endpoint("", nil, u.Request, u.Response, r.limits.wrap(u.Request.RateLimits, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				u.Handle(w, req, r.allowedMethods(req))
 			}))))
 		}
@@ -353,15 +359,16 @@ func MatchedPath(r *http.Request) string {
 
 // endpoint applies the registry's request handling for a matched route
 // around next, the endpoint's stages and handler.
-func (r *Registry[M]) endpoint(path string, req RequestPolicy, resp ResponsePolicy, next http.Handler) http.Handler {
-	return enter(path, req.Timeout, resp, limitBody(req.MaxBodyBytes, r.cross.wrap(req.CrossOrigin, next)))
+func (r *Registry[M]) endpoint(path string, secrets *secretPath, req RequestPolicy, resp ResponsePolicy, next http.Handler) http.Handler {
+	return enter(path, secrets, req.Timeout, resp, limitBody(req.MaxBodyBytes, r.cross.wrap(req.CrossOrigin, next)))
 }
 
 // enter records the endpoint's route and response policy before its stages
 // run, so a request they refuse still names its route and gets its policy,
 // and applies the endpoint's timeout to the connection and the request's
-// context. The unmatched handler enters with an empty route.
-func enter(path string, timeout time.Duration, policy ResponsePolicy, next http.Handler) http.Handler {
+// context. The unmatched handler enters with an empty route. An endpoint
+// with secret params masks them in the path its record reports.
+func enter(path string, secrets *secretPath, timeout time.Duration, policy ResponsePolicy, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		st := stateOf(r.Context())
 		if st == nil {
@@ -371,6 +378,15 @@ func enter(path string, timeout time.Duration, policy ResponsePolicy, next http.
 		deadline := st.connDeadlines(timeout)
 		st.mu.Lock()
 		st.matched = path
+		if secrets != nil {
+			if escaped := r.URL.EscapedPath(); escaped == st.path {
+				st.path = secrets.mask(escaped)
+			} else {
+				// A stage rewrote the path, so the received one's
+				// secret segments cannot be placed.
+				st.path = path
+			}
+		}
 		st.policy = policy
 		st.deadline = deadline
 		st.mu.Unlock()
@@ -407,6 +423,7 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		e.Stages = slices.Clone(e.Stages)
 		e.Request = e.Request.clone()
 		e.Gaps = slices.Clone(e.Gaps)
+		e.SecretParams = slices.Clone(e.SecretParams)
 		if e.When != nil {
 			c := *e.When
 			e.When = &c
@@ -425,7 +442,7 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		return strings.Compare(a.Method, b.Method)
 	})
 	inventory := Inventory[M]{
-		SchemaVersion:       10,
+		SchemaVersion:       11,
 		DefaultRequest:      r.cfg.Request.clone(),
 		DefaultResponse:     r.cfg.Response,
 		ResponseBufferBytes: r.cfg.ResponseBufferBytes,

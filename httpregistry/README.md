@@ -15,7 +15,7 @@ of Manifest and imports neither application code nor the `action` package. It ca
   requests, `security.go` holds the security header policy, `timeout.go`
   sets request deadlines, and `ratelimit.go` meters requests against named
   rate limits, with `ratelimit_memory.go` as the default in-memory token
-  buckets.
+  buckets. `secretpath.go` masks secret path parameters in the record's path.
 - `binding.go` defines the public binding types. `Bind` assembles the endpoint;
   `operationHandler` decodes parameters, invokes the typed operation, and writes
   its response. These are the only binding functions with generic type parameters.
@@ -80,6 +80,16 @@ subtree. Placeholder values are decoded, so an encoded slash (`%2F`) reaches
 the handler as `/` while still matching within one segment. Read them with
 `PathParam`, which is `r.PathValue`.
 
+`Spec.SecretParams` names placeholders whose values are credentials, such as
+the token in `/feeds/{id}/{token}` or a password-reset link. Request logs never
+see those values: `RequestRecord.Path`, which `SlogLog` and the default panic
+report log, shows the placeholder in their place (`/feeds/7/{token}`). A secret
+`{name...}` replaces the whole rest of the path. Each name must be a
+placeholder in the path, once; anything else panics at registration, disabled
+declarations included. The inventory lists them as `secret_params`.
+Requests no endpoint matched, including `ServeMux`'s redirects of unclean
+paths, have no declaration to consult and keep their path as received.
+
 Otherwise `ServeMux` behavior applies unchanged. A `GET` endpoint also serves
 `HEAD`, running the same stages and handler, with the body discarded by the
 server; an explicit `HEAD` endpoint takes precedence. Unclean paths such as
@@ -128,6 +138,7 @@ context and a `RequestRecord`:
 | `Request` | the request as the registry received it |
 | `ID` | the request ID |
 | `ClientIP` | the client's address, as `ClientIP(ctx)` returns it |
+| `Path` | the escaped path, never the query string, with the endpoint's `SecretParams` masked; the declared path when a global stage rewrote the URL before routing, if the endpoint has secrets |
 | `Route` | the declared path of the endpoint that served it; empty when unmatched |
 | `Status` | the final status sent; 200 when the handler wrote nothing; 0 when none was sent |
 | `Bytes` | body bytes sent, after any compression; 0 for `HEAD` |
@@ -146,7 +157,8 @@ a context the registry did not create. Values added after the handler returns
 are lost. A stage that identifies the user, such as a session loader, adds the
 user's attributes with `AddLogAttrs`.
 
-Nothing reads or buffers the request body. Any logger can write the record; the
+A custom writer logs `Path`, not `Request.URL`, so that secret parameters stay
+out of its output. Nothing reads or buffers the request body. Any logger can write the record; the
 registry's only tie to `log/slog` is the `slog.Attr` type of `Attrs`.
 
 ### Panics
@@ -169,7 +181,7 @@ response.
 - **`http.ErrAbortHandler` itself** is recorded without a stack and passed on.
 
 Without `Config.Log`, a recovered panic is logged to `slog.Default()` at
-`ERROR` with its request ID and stack, where `net/http` would otherwise have
+`ERROR` with its method, `Path`, request ID and stack, where `net/http` would otherwise have
 logged it. Nothing else is logged.
 
 ### SlogLog
@@ -179,10 +191,10 @@ that writes one record per request:
 
 | Attribute | Value |
 |---|---|
-| `msg` | `GET /items/7 => HTTP 200 (1.2ms)` |
+| `msg` | `GET /items/7 => HTTP 200 (1.2ms)`, with `RequestRecord.Path` |
 | `request_id` | the request ID |
 | `http.request.method` | the method |
-| `url.path` | the escaped path, never the query string |
+| `url.path` | `RequestRecord.Path`: the escaped path with secret parameters masked, never the query string |
 | `http.route` | the route, when matched |
 | `client.ip` | `RequestRecord.ClientIP`, or `RemoteAddr` when that is not an IP address |
 | `user_agent.original` | the `User-Agent` header |
@@ -729,7 +741,8 @@ back. `rate_limit` lists every limit endpoints may name, `DefaultRateLimit`
 included, with its key, limit, `per_seconds`, burst, `on_error`, and `store`
 (`memory` or `custom`); the names of `RateLimitConfig.Keys`; whether
 `rejected` is `default` or `custom`, and `client_ipv6_prefix`, the prefix length
-by which `KeyClientIP` groups IPv6 clients. The schema version is 10.
+by which `KeyClientIP` groups IPv6 clients. An endpoint lists its
+`secret_params` when it has any. The schema version is 11.
 
 The registry establishes installed dispatch and wrapper construction. A binding
 establishes parameter mapping and its direct operation handle. Wrapper names,

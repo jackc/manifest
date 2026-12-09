@@ -34,6 +34,12 @@ type RequestRecord struct {
 	ID      string
 	// ClientIP is the client address, as ClientIP returns it.
 	ClientIP netip.Addr
+	// Path is the request's escaped path, never its query, with the values
+	// of the endpoint's Spec.SecretParams replaced by their placeholders,
+	// such as "/feeds/7/{token}". Log it rather than Request.URL. When a
+	// global stage rewrote the path before routing, an endpoint with secret
+	// params reports its declared path instead.
+	Path string
 	// Route is the declared path of the endpoint that served the request,
 	// or "" when no endpoint matched.
 	Route string
@@ -78,6 +84,7 @@ type requestState struct {
 	id          string
 	clientIP    netip.Addr
 	matched     string
+	path        string         // the escaped path to report, secrets masked
 	policy      ResponsePolicy // the entered endpoint's, or the registry default
 	deadline    time.Time      // the entered endpoint's; zero for none
 	rateLimited string
@@ -156,7 +163,7 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 		// A recovered panic's response drops headers the handler set, such
 		// as a cookie from an operation that did not finish.
 		headers := w.Header().Clone()
-		st := &requestState{start: start, conn: http.NewResponseController(w), id: id, clientIP: cfg.ClientIP.clientIP(req), policy: cfg.Response}
+		st := &requestState{start: start, conn: http.NewResponseController(w), id: id, clientIP: cfg.ClientIP.clientIP(req), path: req.URL.EscapedPath(), policy: cfg.Response}
 		ctx := context.WithValue(req.Context(), requestKey{}, st)
 		rw := &responseWriter{ResponseWriter: w, req: req, st: st, limit: cfg.ResponseBufferBytes}
 
@@ -205,6 +212,7 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 				Request:           req,
 				ID:                id,
 				ClientIP:          st.clientIP,
+				Path:              st.path,
 				Route:             st.matched,
 				Status:            status,
 				Bytes:             rw.bytes,
@@ -228,7 +236,7 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 				// Without a log, a recovered panic still has to be reported,
 				// where net/http would have reported it.
 				slog.Default().LogAttrs(ctx, slog.LevelError,
-					fmt.Sprintf("httpregistry: panic serving %s %s: %v", req.Method, req.URL.EscapedPath(), p),
+					fmt.Sprintf("httpregistry: panic serving %s %s: %v", req.Method, rec.Path, p),
 					slog.String(RequestIDHeader, id), slog.String("stack", string(stack)))
 			}
 			if abort {

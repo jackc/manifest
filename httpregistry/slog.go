@@ -40,7 +40,7 @@ func writeSlog(ctx context.Context, logger *slog.Logger, rec RequestRecord) {
 		return
 	}
 	r := rec.Request
-	path := r.URL.EscapedPath()
+	path := rec.Path
 	clientIP := r.RemoteAddr
 	if rec.ClientIP.IsValid() {
 		clientIP = rec.ClientIP.String()
