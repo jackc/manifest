@@ -148,11 +148,11 @@ context and a `RequestRecord`:
 | `TimedOut` | whether the handler returned after its endpoint's timeout had passed |
 | `Encoding`, `UncompressedBytes` | the `Content-Encoding` the registry applied (`gzip` or empty), and the body size before it |
 | `RateLimited` | the name of the rate limit that rejected the request, or empty |
-| `Panic`, `Stack` | the recovered value, and its stack for every panic except `http.ErrAbortHandler` |
+| `Panic`, `Stack` | the recovered value, and its stack for every panic except `http.ErrAbortHandler`; otherwise what `SetLogPanic` recorded |
 | `Err` | the last error passed to `SetLogError(ctx, err)` |
 | `Attrs` | the `slog.Attr` values passed to `AddLogAttrs(ctx, …)`, in order |
 
-`AddLogAttrs` and `SetLogError` are safe for concurrent use and do nothing for
+`AddLogAttrs`, `SetLogError`, and `SetLogPanic` are safe for concurrent use and do nothing for
 a context the registry did not create. Values added after the handler returns
 are lost. A stage that identifies the user, such as a session loader, adds the
 user's attributes with `AddLogAttrs`.
@@ -180,7 +180,13 @@ response.
   for a complete one.
 - **`http.ErrAbortHandler` itself** is recorded without a stack and passed on.
 
-Without `Config.Log`, a recovered panic is logged to `slog.Default()` at
+A handler or stage that recovers a panic itself, to answer it with its own
+error response, reports it with `SetLogPanic(ctx, value, debug.Stack())` from
+the deferred function that recovered it. The record's `Panic` and `Stack` then
+hold it, so `SlogLog` writes it at `ERROR` with its stack, and the status is
+whatever the application sent. A panic the registry recovers takes precedence.
+
+Without `Config.Log`, a recovered panic, or one reported with `SetLogPanic`, is logged to `slog.Default()` at
 `ERROR` with its method, `Path`, request ID and stack, where `net/http` would otherwise have
 logged it. Nothing else is logged.
 

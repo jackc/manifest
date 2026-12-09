@@ -68,7 +68,8 @@ type RequestRecord struct {
 	// when none did.
 	RateLimited string
 	// Panic is the recovered value, or nil. Stack is set for every panic
-	// except http.ErrAbortHandler.
+	// except http.ErrAbortHandler. A panic the registry recovers takes
+	// precedence over one the application reported with SetLogPanic.
 	Panic any
 	Stack []byte
 	// Err and Attrs are what SetLogError and AddLogAttrs recorded.
@@ -91,6 +92,8 @@ type requestState struct {
 	mu          sync.Mutex
 	attrs       []slog.Attr
 	err         error
+	panic       any
+	panicStack  []byte
 }
 
 func stateOf(ctx context.Context) *requestState {
@@ -131,6 +134,23 @@ func SetLogError(ctx context.Context, err error) error {
 		st.mu.Unlock()
 	}
 	return err
+}
+
+// SetLogPanic records a panic the application recovered itself, such as one
+// it answers with its own error response, as the request's Panic and Stack.
+// Call it from the deferred function that recovered value, with that
+// goroutine's stack (runtime/debug.Stack). It replaces an earlier report; a
+// nil value changes nothing. It is safe for concurrent use and does nothing
+// for a context the registry did not create.
+func SetLogPanic(ctx context.Context, value any, stack []byte) {
+	if value == nil {
+		return
+	}
+	if st := stateOf(ctx); st != nil {
+		st.mu.Lock()
+		st.panic, st.panicStack = value, stack
+		st.mu.Unlock()
+	}
 }
 
 // serveRequests wraps every request before the global stages: it assigns the
@@ -228,16 +248,19 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 				Err:               st.err,
 				Attrs:             st.attrs,
 			}
+			if p == nil && st.panic != nil {
+				rec.Panic, rec.Stack = st.panic, st.panicStack
+			}
 			st.mu.Unlock()
 			switch {
 			case cfg.Log != nil:
 				cfg.Log.Write(ctx, rec)
-			case stack != nil:
+			case rec.Stack != nil:
 				// Without a log, a recovered panic still has to be reported,
 				// where net/http would have reported it.
 				slog.Default().LogAttrs(ctx, slog.LevelError,
-					fmt.Sprintf("httpregistry: panic serving %s %s: %v", req.Method, rec.Path, p),
-					slog.String(RequestIDHeader, id), slog.String("stack", string(stack)))
+					fmt.Sprintf("httpregistry: panic serving %s %s: %v", req.Method, rec.Path, rec.Panic),
+					slog.String(RequestIDHeader, id), slog.String("stack", string(rec.Stack)))
 			}
 			if abort {
 				// Abort the connection so a client never takes a truncated
