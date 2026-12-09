@@ -118,9 +118,16 @@ func Typed[In, Out any](handler mcp.ToolHandlerFor[In, Out]) Endpoint {
 	return Endpoint{
 		description: Description{Kind: "custom-typed", Arguments: "sdk-typed", Gaps: []string{"handler internals and transitive action calls are not inspected"}},
 		describe:    describeTyped[In, Out],
-		install: func(server *mcp.Server, tool *mcp.Tool, stages []Stage) {
-			mcp.AddTool(server, tool, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, Out, error) {
-				ctx, err := prepare(ctx, req, stages)
+		install: func(server *mcp.Server, tool *mcp.Tool, stages []Stage, report recoverer) {
+			mcp.AddTool(server, tool, func(ctx context.Context, req *mcp.CallToolRequest, in In) (result *mcp.CallToolResult, out Out, err error) {
+				defer func() {
+					if p := recover(); p != nil {
+						report(ctx, p)
+						var zero Out
+						result, out, err = nil, zero, errInternal
+					}
+				}()
+				ctx, err = prepare(ctx, req, stages)
 				if err != nil {
 					var zero Out
 					return nil, zero, err
@@ -140,9 +147,15 @@ func Custom(handler mcp.ToolHandler) Endpoint {
 	}
 	return Endpoint{
 		description: Description{Kind: "custom", Arguments: "raw-json; handler-owned decoding and validation", Gaps: []string{"handler internals, schema enforcement, and transitive action calls are not inspected"}},
-		install: func(server *mcp.Server, tool *mcp.Tool, stages []Stage) {
-			server.AddTool(tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				ctx, err := prepare(ctx, req, stages)
+		install: func(server *mcp.Server, tool *mcp.Tool, stages []Stage, report recoverer) {
+			server.AddTool(tool, func(ctx context.Context, req *mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
+				defer func() {
+					if p := recover(); p != nil {
+						report(ctx, p)
+						result, err = toolError(errInternal), nil
+					}
+				}()
+				ctx, err = prepare(ctx, req, stages)
 				if err != nil {
 					// Match the SDK's typed handling: protocol errors stay protocol errors.
 					if wireErr, ok := err.(*jsonrpc.Error); ok {

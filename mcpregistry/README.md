@@ -91,6 +91,19 @@ stage returning a nil context, produce an `internal error` tool result rather
 than a panic. The SDK runs handlers in their own goroutines without recovering
 panics, so one would stop the whole server.
 
+For the same reason the registry recovers a panic anywhere in a tool call: in
+its stages, its operation or handler, its error policy, or its result
+formatter, for every endpoint kind. The client receives the same `internal
+error` tool result, never the panic value, and the server keeps serving.
+`OnPanic(func(ctx, Panic))`, set before `Server`, reports it; without it, the
+panic is logged to `slog.Default` at `ERROR` with its tool and stack. The
+report runs on the goroutine that panicked, with the call's context as the
+stages that completed left it, so `Panic.Stack` locates the panic and the
+context carries whatever the transport attached, such as an HTTP request's
+log record. It must not panic. Receiving middleware the application adds to
+the SDK server, and SDK protocol methods other than tool calls, are outside
+the registry: recover there in the application.
+
 `Spec.Tool` preserves SDK tool fields, including explicit schemas, descriptions,
 annotations, and extension `_meta`. The library does not derive annotations from
 action mutation flags, install retries, fetch files, or interpret idempotency
@@ -100,8 +113,10 @@ destructive, idempotent, and closed-world. They are hints, not evidence.
 
 ## Inventory contract
 
-`Inventory()` returns schema version 1 and tools sorted by name, from the same
-registrations that install executable handlers. Each entry contains the complete
+`Inventory()` returns schema version 2 and tools sorted by name, from the same
+registrations that install executable handlers. `recovered` is `default` when
+recovered tool panics go to `slog.Default` and `custom` when `OnPanic` reports
+them. Each entry contains the complete
 tool definition, application metadata, installed stage names, endpoint kind,
 argument-processing mode, optional action binding, and explicit inspection gaps.
 Constructors and compilers must be free of I/O so inventories can be built with

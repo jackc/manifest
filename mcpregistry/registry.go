@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -54,14 +56,25 @@ type Entry[M any] struct {
 }
 
 type Inventory[M any] struct {
-	SchemaVersion int        `json:"schema_version"`
-	Tools         []Entry[M] `json:"tools"`
+	SchemaVersion int `json:"schema_version"`
+	// Recovered is "default" when a recovered tool panic is logged to
+	// slog.Default, "custom" when OnPanic reports it.
+	Recovered string     `json:"recovered"`
+	Tools     []Entry[M] `json:"tools"`
+}
+
+// Panic describes a panic recovered from a tool call: from its stages, its
+// operation or handler, its error policy, or its result formatter.
+type Panic struct {
+	Tool  string
+	Value any
+	Stack []byte
 }
 
 // Endpoint can only be built by Bind, BindRaw, Typed, or Custom. Its handler
 // and description cannot be supplied independently by registration callers.
 type Endpoint struct {
-	install     func(*mcp.Server, *mcp.Tool, []Stage)
+	install     func(*mcp.Server, *mcp.Tool, []Stage, recoverer)
 	describe    func(*mcp.Tool)
 	description Description
 }
@@ -73,6 +86,41 @@ type Registry[M any] struct {
 	entries  []Entry[M]
 	names    map[string]bool
 	frozen   bool
+	onPanic  func(context.Context, Panic)
+}
+
+// recoverer reports a panic recovered from a tool call. It must be called from
+// the deferred function that recovered it, so the stack is the panicking one.
+type recoverer func(ctx context.Context, value any)
+
+// OnPanic sets how a recovered tool panic is reported, replacing the default
+// ERROR record on slog.Default. It runs on the goroutine that panicked, with
+// the call's context after any stages that completed, and must not panic. The
+// client receives an "internal error" tool result either way. Set it before
+// Server.
+func (r *Registry[M]) OnPanic(report func(context.Context, Panic)) {
+	if r.frozen {
+		panic("mcpregistry: registration is frozen")
+	}
+	if report == nil {
+		panic("mcpregistry: nil panic report")
+	}
+	r.onPanic = report
+}
+
+// recovered reports a tool panic. The SDK runs each request on its own
+// goroutine without recovering, so an unrecovered panic would stop the
+// whole server.
+func (r *Registry[M]) recovered(tool string) recoverer {
+	return func(ctx context.Context, value any) {
+		stack := make([]byte, 16<<10)
+		stack = stack[:runtime.Stack(stack, false)]
+		if r.onPanic != nil {
+			r.onPanic(ctx, Panic{Tool: tool, Value: value, Stack: stack})
+			return
+		}
+		slog.Default().LogAttrs(ctx, slog.LevelError, fmt.Sprintf("mcpregistry: panic calling tool %s: %v", tool, value), slog.String("stack", string(stack)))
+	}
 }
 
 // New owns a fresh SDK server. Options and protocol capabilities are chosen by
@@ -118,7 +166,7 @@ func (r *Registry[M]) Register(spec Spec[M], endpoint Endpoint) {
 	if endpoint.describe != nil {
 		endpoint.describe(&spec.Tool)
 	}
-	install(endpoint, r.server, &served, stages)
+	install(endpoint, r.server, &served, stages, r.recovered(spec.Tool.Name))
 	names := make([]string, 0, len(stages))
 	for _, stage := range stages {
 		names = append(names, stage.Name)
@@ -148,17 +196,21 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		}
 	}
 	slices.SortFunc(entries, func(a, b Entry[M]) int { return strings.Compare(a.Tool.Name, b.Tool.Name) })
-	return Inventory[M]{SchemaVersion: 1, Tools: entries}
+	recovered := "default"
+	if r.onPanic != nil {
+		recovered = "custom"
+	}
+	return Inventory[M]{SchemaVersion: 2, Recovered: recovered, Tools: entries}
 }
 
 // Report SDK declaration panics (such as invalid schemas) as registry errors.
-func install(endpoint Endpoint, server *mcp.Server, tool *mcp.Tool, stages []Stage) {
+func install(endpoint Endpoint, server *mcp.Server, tool *mcp.Tool, stages []Stage, report recoverer) {
 	defer func() {
 		if p := recover(); p != nil {
 			panic(fmt.Sprintf("mcpregistry: %v", p))
 		}
 	}()
-	endpoint.install(server, tool, stages)
+	endpoint.install(server, tool, stages, report)
 }
 
 // errInternal reports call-time wiring bugs, such as a nil context from a stage
