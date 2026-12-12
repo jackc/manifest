@@ -50,8 +50,10 @@ Each request passes these checks in order; the first failure answers it:
    `error="invalid_token"` and `error_description` to the challenge, and the
    description to the body. An error matching `ErrInsufficientScope` instead
    receives 403 with `insufficient_scope` as both codes.
-3. **Options.** `NoStore` sets `Cache-Control: no-store`. It does not apply to
-   refusals. The request body limit is the endpoint's own
+3. **Options.** `NoStore` adds `no-store` to authenticated responses when the
+   endpoint sends its headers. It preserves the SDK's `no-cache` and
+   `no-transform` directives for both JSON responses and event streams.
+   It does not apply to refusals. The request body limit is the endpoint's own
    (`httpregistry.RequestPolicy.MaxBodyBytes`), applied before this
    middleware runs.
 
@@ -98,7 +100,7 @@ importing the other.
 
 The tests cover the Origin check across methods, each challenge and its
 escaping, the scope error marker, the verified context, the nil-context wiring
-bug, the `NoStore` option and its
-absence, every construction panic, and the handler options behind a loopback
-proxy with the SDK's server. An architecture check rejects imports of other
-Manifest packages that have no approved exception.
+bug, the `NoStore` option and its absence, every construction panic, and both
+JSON and streaming responses behind a loopback proxy with the SDK's server.
+An architecture check rejects imports of other Manifest packages that have
+no approved exception.

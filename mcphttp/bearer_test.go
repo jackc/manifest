@@ -237,6 +237,80 @@ func TestOptionalNoStore(t *testing.T) {
 	}
 }
 
+func TestNoStoreAtResponseCommit(t *testing.T) {
+	cfg := config()
+	cfg.NoStore = true
+	for _, name := range []string{"explicit status", "implicit status", "flush", "controller flush", "empty response"} {
+		t.Run(name, func(t *testing.T) {
+			status := http.StatusOK
+			h := mcphttp.RequireBearer(cfg)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Cache-Control", "private")
+				w.Header().Add("Cache-Control", "no-transform")
+				switch name {
+				case "explicit status":
+					status = http.StatusAccepted
+					w.WriteHeader(status)
+				case "implicit status":
+					_, _ = w.Write([]byte("body"))
+				case "flush":
+					w.(http.Flusher).Flush()
+				case "controller flush":
+					require.NoError(t, http.NewResponseController(w).Flush())
+				}
+			}))
+			w := serve(h, "POST", "Bearer good", nil, "")
+			res := w.Result()
+			require.Equal(t, status, res.StatusCode)
+			require.Equal(t, "private, no-transform, no-store", res.Header.Get("Cache-Control"))
+			require.Equal(t, name == "flush" || name == "controller flush", w.Flushed)
+		})
+	}
+}
+
+func TestNoStorePreservesDirectives(t *testing.T) {
+	cfg := config()
+	cfg.NoStore = true
+	for _, tc := range []struct{ set, want string }{
+		{"", "no-store"},
+		{"No-Store, private", "No-Store, private"},
+		{"private, no-store", "private, no-store"},
+		{`private="X, no-store, Y"`, `private="X, no-store, Y", no-store`},
+		{`example="\", no-store, Y"`, `example="\", no-store, Y", no-store`},
+	} {
+		h := mcphttp.RequireBearer(cfg)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Cache-Control", tc.set)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("body"))
+		}))
+		w := serve(h, "POST", "Bearer good", nil, "")
+		require.Equal(t, tc.want, w.Result().Header.Get("Cache-Control"))
+	}
+}
+
+type duplexWriter struct{ http.ResponseWriter }
+
+func (duplexWriter) EnableFullDuplex() error { return nil }
+
+func TestNoStoreResponseController(t *testing.T) {
+	cfg := config()
+	cfg.NoStore = true
+	h := mcphttp.RequireBearer(cfg)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, canFlush := w.(http.Flusher)
+		require.False(t, canFlush)
+		rc := http.NewResponseController(w)
+		require.NoError(t, rc.EnableFullDuplex())
+		require.ErrorIs(t, rc.Flush(), http.ErrNotSupported)
+		// A failed flush leaves the final headers open for changes.
+		w.Header().Set("Cache-Control", "private")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	r := httptest.NewRequest("POST", "/mcp", nil)
+	r.Header.Set("Authorization", "Bearer good")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(duplexWriter{w}, r)
+	require.Equal(t, "private, no-store", w.Result().Header.Get("Cache-Control"))
+}
+
 func TestInvalidConfigurationPanics(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -298,8 +372,10 @@ func TestGuardedHandlerServesBehindALoopbackProxy(t *testing.T) {
 			User string `json:"user"`
 		}{ctx.Value(userKey{}).(string)}, nil
 	})
-	guarded := func(opts *mcp.StreamableHTTPOptions) http.Handler {
-		return mcphttp.RequireBearer(config())(
+	guarded := func(opts *mcp.StreamableHTTPOptions, noStore bool) http.Handler {
+		cfg := config()
+		cfg.NoStore = noStore
+		return mcphttp.RequireBearer(cfg)(
 			mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, opts))
 	}
 	call := func(h http.Handler) *httptest.ResponseRecorder {
@@ -316,13 +392,29 @@ func TestGuardedHandlerServesBehindALoopbackProxy(t *testing.T) {
 		return w
 	}
 
-	w := call(guarded(mcphttp.StreamableHTTPOptions()))
+	w := call(guarded(mcphttp.StreamableHTTPOptions(), false))
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.Equal(t, "application/json", w.Header().Get("Content-Type"))
 	require.Contains(t, w.Body.String(), `"structuredContent":{"user":"good"}`)
+	require.Equal(t, "no-cache, no-transform", w.Result().Header.Get("Cache-Control"))
+
+	// The SDK sets its own cache directives after bearer verification.
+	for _, jsonResponse := range []bool{true, false} {
+		opts := mcphttp.StreamableHTTPOptions()
+		opts.JSONResponse = jsonResponse
+		w := call(guarded(opts, true))
+		res := w.Result()
+		require.Equal(t, http.StatusOK, res.StatusCode, w.Body.String())
+		require.Equal(t, "no-cache, no-transform, no-store", res.Header.Get("Cache-Control"))
+		require.Contains(t, w.Body.String(), `"structuredContent":{"user":"good"}`)
+		if !jsonResponse {
+			require.Equal(t, "text/event-stream", res.Header.Get("Content-Type"))
+			require.True(t, w.Flushed)
+		}
+	}
 
 	// The SDK's own protection would refuse the proxied request.
 	opts := mcphttp.StreamableHTTPOptions()
 	opts.DisableLocalhostProtection = false
-	require.Equal(t, http.StatusForbidden, call(guarded(opts)).Code)
+	require.Equal(t, http.StatusForbidden, call(guarded(opts, false)).Code)
 }

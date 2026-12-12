@@ -49,7 +49,8 @@ type Bearer struct {
 	// error_description, so it must be safe to disclose. An error matching
 	// ErrInsufficientScope receives 403; any other error receives 401.
 	Verify func(ctx context.Context, token string) (context.Context, error)
-	// NoStore sets Cache-Control: no-store on authenticated responses.
+	// NoStore adds no-store to the authenticated response's Cache-Control
+	// directives, preserving those set by the endpoint.
 	NoStore bool
 }
 
@@ -71,6 +72,9 @@ func RequireBearer(b Bearer) func(http.Handler) http.Handler {
 		challenge += fmt.Sprintf(`, scope=%q`, b.Scope)
 	}
 	return func(next http.Handler) http.Handler {
+		if b.NoStore {
+			next = noStore(next)
+		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Check every method against the configured public origin, even
 			// behind a proxy. Non-browser clients may omit Origin entirely.
@@ -99,9 +103,6 @@ func RequireBearer(b Bearer) func(http.Handler) http.Handler {
 				// the endpoint without the verified identity.
 				writeJSON(w, http.StatusInternalServerError, errorBody{Error: "internal error"})
 				return
-			}
-			if b.NoStore {
-				w.Header().Set("Cache-Control", "no-store")
 			}
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
