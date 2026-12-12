@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/manifest/httpregistry"
 	"github.com/stretchr/testify/require"
@@ -144,7 +145,7 @@ func TestRecordContents(t *testing.T) {
 	w := serve(h, req)
 	require.Same(t, req, got.Request, "the record carries the request as received")
 	require.Equal(t, w.Header().Get(httpregistry.RequestIDHeader), got.ID)
-	require.Equal(t, got.ID, httpregistry.RequestID(gotCtx), "Write gets the handler's context")
+	require.Equal(t, got.ID, httpregistry.RequestID(gotCtx), "Write can read the registry's request state")
 	require.Equal(t, "/{rest...}", got.Route)
 	require.Equal(t, http.StatusTeapot, got.Status)
 	require.EqualValues(t, 3, got.Bytes)
@@ -154,6 +155,52 @@ func TestRecordContents(t *testing.T) {
 	require.Nil(t, got.Stack)
 	require.Same(t, failure, got.Err)
 	require.Equal(t, []slog.Attr{slog.String("user_id", "u1")}, got.Attrs)
+}
+
+func TestRequestLogContext(t *testing.T) {
+	type traceKey struct{}
+	deadline := time.Now().Add(time.Hour)
+	incoming, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	incoming = context.WithValue(incoming, traceKey{}, "incoming")
+	stage := httpregistry.Stage{Name: "trace", Wrap: func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx := context.WithValue(r.Context(), traceKey{}, "stage")
+			httpregistry.AddLogAttrs(ctx, slog.String("tenant", ctx.Value(tenantKey{}).(string)))
+			if r.URL.Path == "/refused" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}}
+	var statuses []int
+	log := &httpregistry.RequestLog{Name: "capture", Write: func(ctx context.Context, rec httpregistry.RequestRecord) {
+		statuses = append(statuses, rec.Status)
+		require.Equal(t, "incoming", ctx.Value(traceKey{}))
+		require.Nil(t, ctx.Value(tenantKey{}))
+		got, _ := ctx.Deadline()
+		require.Equal(t, deadline, got)
+		require.Equal(t, incoming.Err(), ctx.Err())
+		require.Equal(t, rec.ID, httpregistry.RequestID(ctx))
+		require.Equal(t, rec.ClientIP, httpregistry.ClientIP(ctx))
+		require.Equal(t, "shop", rec.Zone)
+		require.Equal(t, []slog.Attr{slog.String("tenant", "a.shop.test")}, rec.Attrs)
+	}}
+	reg := httpregistry.New(compiler, httpregistry.Config{Zone: hostZones(), Stages: []httpregistry.Stage{stage}, Log: log})
+	reg.Handle(zoned("GET", "/", "shop"), httpregistry.Custom(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "stage", r.Context().Value(traceKey{}))
+		require.Equal(t, "a.shop.test", r.Context().Value(tenantKey{}))
+		endpointDeadline, hasDeadline := r.Context().Deadline()
+		require.True(t, hasDeadline)
+		require.True(t, endpointDeadline.Before(deadline))
+		w.WriteHeader(http.StatusNoContent)
+	})))
+	h := reg.Handler()
+	serve(h, httptest.NewRequestWithContext(incoming, "GET", "http://a.shop.test/", nil))
+	cancel()
+	serve(h, httptest.NewRequestWithContext(incoming, "GET", "http://a.shop.test/refused", nil))
+	require.Equal(t, []int{http.StatusNoContent, http.StatusForbidden}, statuses)
 }
 
 func TestRequestID(t *testing.T) {

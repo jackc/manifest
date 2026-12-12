@@ -183,8 +183,16 @@ stages run, whatever the configuration. It:
 
 ### The record
 
-`Config.Log` is a `*RequestLog{Name, Write}`. `Write` receives the handler's
-context and a `RequestRecord`:
+`Config.Log` is a `*RequestLog{Name, Write}`. The registry calls
+`Write(ctx, rec)` with the incoming request's context plus the registry's
+request state. This applies even when a resolver or stage ends the request
+before it reaches a handler. The context retains the caller's values,
+deadline, and cancellation. `RequestID(ctx)` and `ClientIP(ctx)` work here.
+
+The endpoint's deadline and values added by the zone resolver or stages
+belong to derived contexts. To include a tenant or user ID in the record,
+call `AddLogAttrs` where the ID becomes available. Read the resolved zone
+from `rec.Zone`. The `RequestRecord` contains the following fields.
 
 | Field | Value |
 |---|---|
@@ -206,10 +214,9 @@ context and a `RequestRecord`:
 | `Err` | the last error passed to `SetLogError(ctx, err)` |
 | `Attrs` | the `slog.Attr` values passed to `AddLogAttrs(ctx, …)`, in order |
 
-`AddLogAttrs`, `SetLogError`, and `SetLogPanic` are safe for concurrent use and do nothing for
-a context the registry did not create. Values added after the handler returns
-are lost. A stage that identifies the user, such as a session loader, adds the
-user's attributes with `AddLogAttrs`.
+`AddLogAttrs`, `SetLogError`, and `SetLogPanic` are safe for concurrent use.
+Pass the registry's request context or one derived from it. They do nothing
+for unrelated contexts. Values added after the handler returns are lost.
 
 A custom writer logs `Path`, not `Request.URL`, so that secret parameters stay
 out of its output. Nothing reads or buffers the request body. Any logger can write the record; the

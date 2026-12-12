@@ -22,8 +22,11 @@ type RequestLog struct {
 	// Name is reported by the inventory, as stage and unmatched handler
 	// names are.
 	Name string
-	// Write is called after the request finishes, with the context the
-	// handler ran with. It must not retain rec.Request's body.
+	// Write is called after the request finishes. Its context is the
+	// incoming request's context with the registry's request state added
+	// before zone resolution. It excludes the endpoint deadline and values
+	// added by the resolver or stages. Use AddLogAttrs to include those
+	// values in rec.Attrs. Write must not retain rec.Request's body.
 	Write func(ctx context.Context, rec RequestRecord)
 }
 
