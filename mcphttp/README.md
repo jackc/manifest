@@ -69,11 +69,16 @@ and returns a generic invalid-token error instead. To mark a valid token that
 lacks the scope, return `InsufficientScope(err)`, which keeps `err`'s message,
 or any error wrapping `ErrInsufficientScope`.
 
-Invalid configuration panics at construction: an `Origin` that is not a
-lowercase `http` or `https` origin as browsers serialize it (no path, trailing
-slash, query, fragment, credentials, or default port), a
-`ResourceMetadataURL` that is not an absolute `http` or `https` URL, or a nil
-`Verify`.
+`RequireBearer` panics at construction if any of these requirements are unmet.
+
+- `Origin` must be a lowercase `http` or `https` origin with a hostname. Omit
+  credentials, paths, trailing slashes, queries, fragments, and the scheme's
+  default port (80 for HTTP, 443 for HTTPS). Write other ports as decimal
+  numbers from 1 through 65535 without leading zeros, as in
+  `https://example.com:8443`.
+- `ResourceMetadataURL` must be an absolute `http` or `https` URL.
+- `Verify` must be non-nil.
+
 `InsufficientScope(nil)` also panics.
 
 ## Handler options

@@ -74,6 +74,7 @@ func TestOriginIsCheckedBeforeCredentials(t *testing.T) {
 		{"absent", nil, true},
 		{"configured", []string{origin}, true},
 		{"other", []string{"https://evil.example"}, false},
+		{"explicit default port", []string{origin + ":443"}, false},
 		{"trailing slash", []string{origin + "/"}, false},
 		{"other case", []string{"https://Example.com"}, false},
 		{"empty", []string{""}, false},
@@ -325,9 +326,15 @@ func TestInvalidConfigurationPanics(t *testing.T) {
 		{"origin with credentials", func(b *mcphttp.Bearer) { b.Origin = "https://user@example.com" }, "origin"},
 		{"origin with uppercase scheme", func(b *mcphttp.Bearer) { b.Origin = "HTTPS://example.com" }, "origin"},
 		{"origin with uppercase host", func(b *mcphttp.Bearer) { b.Origin = "https://Example.com" }, "origin"},
+		{"origin with port but no hostname", func(b *mcphttp.Bearer) { b.Origin = "https://:8443" }, "origin"},
 		{"origin with default https port", func(b *mcphttp.Bearer) { b.Origin = origin + ":443" }, "origin"},
 		{"origin with default http port", func(b *mcphttp.Bearer) { b.Origin = "http://example.com:80" }, "origin"},
 		{"origin with empty port", func(b *mcphttp.Bearer) { b.Origin = origin + ":" }, "origin"},
+		{"origin with port zero", func(b *mcphttp.Bearer) { b.Origin = origin + ":0" }, "origin"},
+		{"origin with padded https port", func(b *mcphttp.Bearer) { b.Origin = origin + ":0443" }, "origin"},
+		{"origin with padded http port", func(b *mcphttp.Bearer) { b.Origin = "http://example.com:080" }, "origin"},
+		{"origin with padded nondefault port", func(b *mcphttp.Bearer) { b.Origin = "https://[::1]:08443" }, "origin"},
+		{"origin with port out of range", func(b *mcphttp.Bearer) { b.Origin = origin + ":65536" }, "origin"},
 		{"origin with other scheme", func(b *mcphttp.Bearer) { b.Origin = "ftp://example.com" }, "origin"},
 		{"relative origin", func(b *mcphttp.Bearer) { b.Origin = "example.com" }, "origin"},
 		{"no metadata URL", func(b *mcphttp.Bearer) { b.ResourceMetadataURL = "" }, "resource metadata"},
@@ -347,10 +354,21 @@ func TestInvalidConfigurationPanics(t *testing.T) {
 			mcphttp.RequireBearer(cfg)
 		})
 	}
-	for _, valid := range []string{"http://localhost:8080", "http://127.0.0.1:3000", "http://[::1]:3000", "https://example.com:8443"} {
-		cfg := config()
-		cfg.Origin = valid
-		require.NotPanics(t, func() { mcphttp.RequireBearer(cfg) }, valid)
+}
+
+func TestValidOrigins(t *testing.T) {
+	for _, valid := range []string{
+		"http://localhost:8080", "http://127.0.0.1:3000", "http://[::1]:3000", "https://[::1]",
+		"https://example.com:8443", "http://example.com:443", "https://example.com:80",
+		"https://example.com:1", "https://example.com:65535",
+	} {
+		t.Run(valid, func(t *testing.T) {
+			cfg := config()
+			cfg.Origin = valid
+			h := mcphttp.RequireBearer(cfg)(echoUser)
+			w := serve(h, "POST", "Bearer good", http.Header{"Origin": {valid}}, "")
+			require.Equal(t, http.StatusOK, w.Code)
+		})
 	}
 }
 

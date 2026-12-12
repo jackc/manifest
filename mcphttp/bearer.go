@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -37,6 +38,7 @@ func (e insufficientScopeError) Is(target error) bool { return target == ErrInsu
 // required; the other fields are optional.
 type Bearer struct {
 	// Origin is the endpoint's public origin, such as https://example.com.
+	// Omit the default port. Write other ports as 1–65535 without leading zeros.
 	// A request with an Origin header must send exactly this value.
 	Origin string
 	// ResourceMetadataURL locates the protected resource metadata (RFC 9728),
@@ -59,7 +61,7 @@ type Bearer struct {
 // panics.
 func RequireBearer(b Bearer) func(http.Handler) http.Handler {
 	if !isOrigin(b.Origin) {
-		panic("mcphttp: origin must be a lowercase http or https origin without a default port, path, query, or fragment")
+		panic("mcphttp: origin must be a lowercase http or https origin with a hostname and an optional nondefault port (1-65535, no leading zeros)")
 	}
 	if u, err := url.Parse(b.ResourceMetadataURL); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		panic("mcphttp: resource metadata URL must be an absolute http or https URL")
@@ -113,13 +115,19 @@ func RequireBearer(b Bearer) func(http.Handler) http.Handler {
 // exact comparison can match it.
 func isOrigin(s string) bool {
 	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" ||
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" ||
 		u.Scheme+"://"+u.Host != s || strings.ToLower(u.Host) != u.Host {
 		return false
 	}
 	port := u.Port()
-	return !(u.Scheme == "https" && port == "443") && !(u.Scheme == "http" && port == "80") &&
-		!strings.HasSuffix(u.Host, ":")
+	if port == "" {
+		return !strings.HasSuffix(u.Host, ":")
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || port[0] == '0' {
+		return false
+	}
+	return !(u.Scheme == "https" && n == 443) && !(u.Scheme == "http" && n == 80)
 }
 
 // writeChallenge points clients at the protected resource metadata. Missing

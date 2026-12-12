@@ -23,10 +23,12 @@ Applications own their dependencies, metadata, and policy semantics.
 - `github.com/jackc/manifest/mcpregistry`: explicit MCP tool registration, typed
   and raw operation bindings, context policies, and an inventory of those same
   declarations. See the [MCP registry contract](mcpregistry/README.md).
-- `github.com/jackc/manifest/mcphttp`: bearer-token middleware for an MCP
-  Streamable HTTP endpoint (Origin check, RFC 6750 challenges, per-user POST
-  limits) around an application's token verifier, and the SDK handler options
-  it makes safe. See the [MCP over HTTP contract](mcphttp/README.md).
+- `github.com/jackc/manifest/mcphttp`: bearer-token middleware and SDK handler
+  options for an MCP Streamable HTTP endpoint. The middleware checks the
+  origin, calls the application's token verifier, and issues RFC 6750 challenges.
+  For per-user POST limits, configure an `httpregistry` rate-limit key that reads
+  the verified identity and attach a named limit to POST. See the
+  [MCP over HTTP contract](mcphttp/README.md).
 - `github.com/jackc/manifest/httpserver`: runs a handler, usually a
   registry's, with server timeouts and header limits chosen to fit the
   registry's per-endpoint timeouts, and graceful shutdown on SIGINT, SIGTERM,
