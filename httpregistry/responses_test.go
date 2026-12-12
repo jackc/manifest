@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/jackc/manifest/httpregistry"
 	"github.com/stretchr/testify/require"
@@ -149,10 +150,70 @@ func TestReadFrom(t *testing.T) {
 		buffer httpregistry.BufferMode
 		used   bool
 	}{{httpregistry.Streaming, true}, {httpregistry.Buffered, false}} {
+		var cfg httpregistry.Config
+		rec := capture(&cfg)
 		w := &readerFromRecorder{ResponseRecorder: httptest.NewRecorder()}
-		registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{Buffer: tc.buffer}, copyBody).ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+		registryWith(cfg, httpregistry.ResponsePolicy{Buffer: tc.buffer}, copyBody).ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
 		require.Equal(t, "0123456789", w.Body.String(), tc.buffer)
+		require.EqualValues(t, 10, rec.Bytes, tc.buffer)
 		require.Equal(t, tc.used, w.used, "%s: sendfile is kept only when streaming", tc.buffer)
+	}
+}
+
+func TestReadFromBeforeFirstByte(t *testing.T) {
+	for _, mode := range []httpregistry.BufferMode{httpregistry.Buffered, httpregistry.Streaming} {
+		for _, tc := range []struct {
+			name   string
+			src    io.Reader
+			err    error
+			status int
+			body   string
+		}{
+			{"read error", errReader{}, errRead, http.StatusServiceUnavailable, "unavailable\n"},
+			{"empty", struct{ io.Reader }{strings.NewReader("")}, nil, http.StatusNoContent, ""},
+		} {
+			t.Run(string(mode)+"/"+tc.name, func(t *testing.T) {
+				var cfg httpregistry.Config
+				rec := capture(&cfg)
+				h := registryWith(cfg, httpregistry.ResponsePolicy{Buffer: mode}, func(rw http.ResponseWriter, r *http.Request) {
+					n, err := io.Copy(rw, tc.src)
+					require.Zero(t, n)
+					require.ErrorIs(t, err, tc.err)
+					rw.Header().Set("X-After-Copy", "yes")
+					if err != nil {
+						http.Error(rw, "unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					rw.WriteHeader(http.StatusNoContent)
+				})
+				w := &readerFromRecorder{ResponseRecorder: httptest.NewRecorder()}
+				h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+				require.Equal(t, tc.status, w.Code)
+				require.Equal(t, "yes", w.Result().Header.Get("X-After-Copy"))
+				require.Equal(t, tc.body, w.Body.String())
+				require.Equal(t, tc.status, rec.Status)
+				require.EqualValues(t, len(tc.body), rec.Bytes)
+			})
+		}
+	}
+}
+
+func TestStreamingReadFromDataAndError(t *testing.T) {
+	for _, body := range []string{"x", "longer than one byte"} {
+		var cfg httpregistry.Config
+		rec := capture(&cfg)
+		h := registryWith(cfg, httpregistry.ResponsePolicy{Buffer: httpregistry.Streaming}, func(rw http.ResponseWriter, r *http.Request) {
+			// The source returns the error in the same read as the last byte.
+			src := iotest.DataErrReader(io.MultiReader(strings.NewReader(body), errReader{}))
+			n, err := io.Copy(rw, src)
+			require.ErrorIs(t, err, errRead)
+			require.EqualValues(t, len(body), n)
+		})
+		w := &readerFromRecorder{ResponseRecorder: httptest.NewRecorder()}
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+		require.Equal(t, body, w.Body.String())
+		require.Equal(t, http.StatusOK, rec.Status)
+		require.EqualValues(t, len(body), rec.Bytes)
 	}
 }
 

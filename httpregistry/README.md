@@ -547,6 +547,11 @@ A `Streaming` response is sent as soon as the handler writes the status or
 body, and keeps the wrapped writer's `ReadFrom`. Declare it for event streams,
 large downloads, and handlers that manage their own flushing.
 
+In either mode, `ReadFrom` waits for the first byte before choosing an
+implicit 200. If `io.Copy` reaches EOF or a read error before writing anything,
+the handler can still set headers and choose a status, such as 204 for an
+empty result or 503 for a failed read.
+
 ### Cache-Control
 
 `CacheControl.Mode` is applied when the response is sent, including a

@@ -116,21 +116,29 @@ func (w *responseWriter) count(n int64) {
 	}
 }
 
-// ReadFrom keeps sendfile for streaming responses: io.Copy uses the wrapped
-// writer's ReadFrom when it has one.
+// ReadFrom leaves the status open until the source provides data.
 func (w *responseWriter) ReadFrom(r io.Reader) (int64, error) {
-	if w.status == 0 && !w.hijacked {
-		w.WriteHeader(http.StatusOK)
+	var first int64
+	if !w.sent && !w.hijacked {
+		_, hasReadFrom := w.ResponseWriter.(io.ReaderFrom)
+		if !hasReadFrom || w.status != 0 || w.policy().Buffer != Streaming {
+			return io.Copy(writerOnly{w}, r)
+		}
+		// Send the first byte through Write to apply the response policy,
+		// then let the wrapped writer use sendfile for the rest. CopyN
+		// would drop an error returned together with the first byte.
+		var err error
+		first, err = io.Copy(writerOnly{w}, io.LimitReader(r, 1))
+		if err != nil || first == 0 {
+			return first, err
+		}
 	}
-	if w.sent || w.hijacked {
-		n, err := io.Copy(w.ResponseWriter, r)
-		w.count(n)
-		return n, err
-	}
-	return io.Copy(writerOnly{w}, r)
+	n, err := io.Copy(w.ResponseWriter, r)
+	w.count(n)
+	return first + n, err
 }
 
-// writerOnly hides ReadFrom, so io.Copy into a buffered response calls Write.
+// writerOnly hides ReadFrom so io.Copy calls Write.
 type writerOnly struct{ io.Writer }
 
 // Flush sends a buffered response early: a handler that flushes wants the
