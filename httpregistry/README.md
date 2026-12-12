@@ -377,14 +377,15 @@ registry:
   server `WriteTimeout` no longer than the timeout, while a client that stops
   reading is cut off.
 
-The timeout bounds the handler's work, not the client: the registry sets no
-read deadline. A client that trickles the request body is bounded by
-`http.Server`'s `ReadTimeout` (or by the proxy in front), which `net/http`
-coordinates with its own connection handling, and which `httpserver` sets by
-default; a body read it cuts off fails
-with a timeout `net.Error`, which a binding reports as an `InputError`. An
-endpoint that accepts a long upload declares `NoTimeout` and enforces its own
-limit.
+The context deadline does not interrupt a blocked body read. The server's
+`ReadTimeout` or an upstream proxy bounds a slow client. A read cut off by
+`ReadTimeout` fails with a timeout `net.Error`, which a binding reports as an
+`InputError`. Keep the server's read timeout short enough to handle that
+error and flush the response before the endpoint's write deadline.
+[Manifest's HTTP server](../httpserver/README.md#choosing-custom-timeouts)
+defaults to 45s for headers and body, leaving at least 15s before the
+default endpoint's 60s write deadline. Raising the server's `WriteTimeout`
+alone cannot extend a routed endpoint's write deadline.
 
 The registry does not run the handler on another goroutine or answer while it
 runs, as `http.TimeoutHandler` does: the handler owns the response until it

@@ -26,7 +26,7 @@ const NoTimeout time.Duration = -1
 // Defaults applied by New to zero Config fields.
 const (
 	DefaultReadHeaderTimeout = 10 * time.Second
-	DefaultReadTimeout       = 60 * time.Second
+	DefaultReadTimeout       = 45 * time.Second
 	DefaultWriteTimeout      = 60 * time.Second
 	DefaultIdleTimeout       = 3 * time.Minute
 	DefaultMaxHeaderBytes    = 64 << 10
@@ -52,13 +52,12 @@ type Config struct {
 	// activation. Run closes it.
 	Listener net.Listener
 
-	// ReadHeaderTimeout bounds reading a request's headers, from the
-	// first byte of the request.
+	// ReadHeaderTimeout bounds reading the request line and headers.
 	ReadHeaderTimeout time.Duration
-	// ReadTimeout bounds reading the whole request, headers and body,
-	// from the first byte of the request. It is what stops a client that
-	// trickles the body: httpregistry's RequestPolicy.Timeout sets no read
-	// deadline. An httpregistry endpoint declaring NoTimeout lifts it.
+	// ReadTimeout bounds reading the whole request, including headers
+	// and body. Leave time to send a read error before httpregistry's
+	// write deadline at twice RequestPolicy.Timeout. An endpoint with
+	// httpregistry.NoTimeout clears the read deadline.
 	ReadTimeout time.Duration
 	// WriteTimeout bounds writing the response, from the end of reading
 	// the request's headers. An httpregistry endpoint replaces it with its

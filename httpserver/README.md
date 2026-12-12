@@ -27,7 +27,7 @@ other negative value panic.
 | Field | Default | Bounds |
 | --- | --- | --- |
 | `ReadHeaderTimeout` | 10s | reading the request line and headers |
-| `ReadTimeout` | 60s | reading the whole request, headers and body |
+| `ReadTimeout` | 45s | reading the whole request, headers and body |
 | `WriteTimeout` | 60s | writing a response no registry endpoint entered |
 | `IdleTimeout` | 3m | a keep-alive connection waiting for its next request |
 | `MaxHeaderBytes` | 64 KiB | the request line and headers |
@@ -53,19 +53,13 @@ deadline, but sets no read deadline.
 - **`ReadHeaderTimeout` 10s** stops a connection that opens and never
   finishes its headers. Ten seconds is far more than a proxy on the same
   host needs.
-- **`ReadTimeout` 60s** is now the only bound on a client that trickles the
-  request body, since the registry's timeout does not cover reads. It is
-  counted from the request's first byte, so it is longer than the registry's
-  default timeout: for an ordinary request the endpoint's timeout, which
-  ends the handler's work, comes first, and the read timeout only cuts off a
-  body still arriving after that. A body read it cuts off fails with a
-  timeout `net.Error`, which an `httpregistry` binding reports as an
-  `InputError`; the registry's write deadline lets that answer reach the
-  client. An endpoint that accepts long uploads declares `NoTimeout`, which
-  clears the read deadline for that request, and enforces its own limit. An
-  endpoint with a timeout longer than 60s that also reads a slow body needs
-  a larger `ReadTimeout` too. Once the body is read, the read timeout
-  passing does not cancel the request or affect the response.
+- **`ReadTimeout` 45s** bounds the entire request read, including headers.
+  A blocked body read can outlast the endpoint's 30s context deadline. If
+  the read times out, it returns a timeout `net.Error`, which an
+  `httpregistry` binding reports as an `InputError`. The default write
+  deadline leaves at least 15s after the read cutoff to handle the error
+  and flush the response. Once the handler has read the body, it can
+  continue working past the read deadline.
 - **`WriteTimeout` 60s** is set, though for routed requests it never
   applies: `net/http` sets it before the handler runs, and an `httpregistry`
   endpoint replaces it with its own write deadline (twice its timeout from
@@ -78,7 +72,7 @@ deadline, but sets no read deadline.
   upstream connections. If the backend closed idle connections first, Caddy
   could send a request on a connection the backend was closing and answer
   the client with a 502. Without it, `net/http` would fall back to the
-  60s `ReadTimeout`.
+  45s `ReadTimeout`.
 - **`MaxHeaderBytes` 64 KiB** is far below `net/http`'s 1 MiB default and
   well above what the apps' cookies, bearer tokens, and Caddy's
   `X-Forwarded-*` headers need. A larger request gets a 431.
@@ -87,6 +81,25 @@ deadline, but sets no read deadline.
   and answer. It fits within systemd's default 90s stop timeout; a
   container runtime that waits less, such as Docker's 10s, needs a shorter
   one.
+
+### Choosing custom timeouts
+
+The server starts the read timer before parsing headers. The registry
+starts its timers after header parsing and sets the write deadline to
+twice the endpoint's `RequestPolicy.Timeout`. For endpoints that read
+request bodies, keep `ReadTimeout` comfortably below that write budget.
+With equal durations and fast headers, the registry can log a status and
+byte count even if the final flush fails and the client sees an unexpected EOF.
+Increasing the server's `WriteTimeout` alone has no effect once the
+registry has replaced it.
+
+Check the shortest timeout among endpoints that read bodies. For example,
+a 10s endpoint timeout gives the handler 20s to finish writing. The default
+45s read timeout would expire too late to send a body-read error.
+
+A longer endpoint timeout allows more processing time but does not extend
+the server's read deadline. For long uploads, an endpoint can declare
+`httpregistry.NoTimeout` and enforce its own limits on reading and writing.
 
 ## Graceful shutdown
 

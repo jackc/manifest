@@ -108,7 +108,7 @@ var ok = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.Writ
 func TestDefaults(t *testing.T) {
 	cfg := httpserver.New(ok, httpserver.Config{Addr: ":0"}).Config()
 	require.Equal(t, 10*time.Second, cfg.ReadHeaderTimeout)
-	require.Equal(t, 60*time.Second, cfg.ReadTimeout)
+	require.Equal(t, 45*time.Second, cfg.ReadTimeout)
 	require.Equal(t, 60*time.Second, cfg.WriteTimeout)
 	require.Equal(t, 3*time.Minute, cfg.IdleTimeout)
 	require.Equal(t, 64<<10, cfg.MaxHeaderBytes)
@@ -470,6 +470,40 @@ func TestReadTimeoutStopsTricklingBody(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("body read was not cut off")
 	}
+}
+
+func TestRegistryBodyReadTimeoutResponse(t *testing.T) {
+	reg := httpregistry.New(func(httpregistry.Spec[struct{}]) ([]httpregistry.Stage, error) { return nil, nil }, httpregistry.Config{})
+	// Keep the default relationship between the server's read timeout
+	// and the registry's write deadline without waiting tens of seconds.
+	const scale = 100
+	timeout := reg.Inventory().DefaultRequest.Timeout / scale
+	spec := httpregistry.Spec[struct{}]{Method: "POST", Path: "/", Request: httpregistry.RequestPolicy{Timeout: timeout}}
+	reg.Handle(spec, httpregistry.Custom(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := io.ReadAll(r.Body)
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Errorf("body read returned %v, want a timeout", err)
+			return
+		}
+		// Allow for some work between the failed read and the response.
+		time.Sleep(20 * time.Millisecond)
+		http.Error(w, "body timeout", http.StatusRequestTimeout)
+	})))
+	r := start(t, reg.Handler(), httpserver.Config{IgnoreSignals: true, ReadTimeout: httpserver.DefaultReadTimeout / scale})
+	conn := dial(t, r.addr)
+	require.NoError(t, conn.SetDeadline(time.Now().Add(3*time.Second)))
+	_, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nab")
+	require.NoError(t, err)
+
+	// A write can succeed in net/http's buffer but fail at the final flush.
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusRequestTimeout, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, "body timeout\n", string(body))
 }
 
 // The registry's per-endpoint timeouts and the server's defaults work
