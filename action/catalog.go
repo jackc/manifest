@@ -38,8 +38,9 @@ func NewCatalog[D, M any](opts CatalogOptions[D, M]) *Catalog[D, M] {
 	return &Catalog[D, M]{dispatcher: opts.Dispatcher, validate: opts.Validate}
 }
 
-// Define validates and registers an action, panicking on an invalid
-// definition, an empty name, a missing handler, or a duplicate name.
+// Define validates and registers an action. It panics if the catalog's
+// validator rejects the definition, the name is empty or duplicated, the
+// handler is missing, or the parameter type P is not a struct.
 func (c *Catalog[D, M]) Define[P, R any](def Definition[D, M, P, R]) *CatalogAction[D, M, P, R] {
 	if c.validate != nil {
 		if err := c.validate(definitionInfo[M]{def.Name, def.Description, def.Metadata}); err != nil {

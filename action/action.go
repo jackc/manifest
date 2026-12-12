@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -54,9 +55,16 @@ type AnyAction[D, M any] interface {
 	// NewResult returns a pointer to a zero result value. It describes the
 	// result type, for example to generate a schema; it is never invoked.
 	NewResult() any
+	// Invoke requires a non-nil pointer of the type returned by NewParams.
+	// It rejects invalid parameter destinations before entering middleware.
 	Invoke(context.Context, *Dispatcher[D, M], D, any) (any, error)
 }
 
+// Definition describes an action. The parameter type P must be a struct.
+// Use struct{} for actions that take no parameters.
+// If *P implements Validate() error, the dispatcher calls it inside middleware
+// before passing the resulting value to Handler. A pointer receiver can
+// normalize fields in place. A validation error prevents Handler from running.
 type Definition[D, M, P, R any] struct {
 	Name        string
 	Description string
@@ -76,11 +84,14 @@ type Registry[D, M any] struct {
 	actions map[string]AnyAction[D, M]
 }
 
-// Define registers an action, panicking on an empty name, missing handler,
-// or duplicate name within this registry.
+// Define registers an action. It panics if the name is empty or duplicated,
+// the handler is missing, or the parameter type P is not a struct.
 func (registry *Registry[D, M]) Define[P, R any](def Definition[D, M, P, R]) *Action[D, M, P, R] {
 	if def.Name == "" || def.Handler == nil {
 		panic("action: action name and handler are required")
+	}
+	if typ := reflect.TypeFor[P](); typ.Kind() != reflect.Struct {
+		panic(fmt.Sprintf("action: parameter type for %q must be a struct, got %v", def.Name, typ))
 	}
 	a := &Action[D, M, P, R]{registry: registry, def: def}
 	registry.mu.Lock()
@@ -144,6 +155,8 @@ func (a *Action[D, M, P, R]) NewResult() any      { return new(R) }
 
 // Call invokes the action with this call's dependencies and parameters. The
 // dispatcher must use the registry in which the action was defined.
+// Validation operates on a shallow copy of p, so referenced data may be shared
+// with the caller.
 func (a *Action[D, M, P, R]) Call(ctx context.Context, d *Dispatcher[D, M], dependencies D, p P) (R, error) {
 	var zero R
 	v, err := a.Invoke(ctx, d, dependencies, &p)
@@ -162,6 +175,8 @@ func (a *Action[D, M, P, R]) Call(ctx context.Context, d *Dispatcher[D, M], depe
 	return r, nil
 }
 
+// Invoke takes a non-nil *P, such as the value returned by NewParams.
+// Validation can modify the supplied parameters in place.
 func (a *Action[D, M, P, R]) Invoke(ctx context.Context, d *Dispatcher[D, M], dependencies D, raw any) (any, error) {
 	if a.registry != d.registry {
 		return nil, ErrWrongRegistry
@@ -169,6 +184,9 @@ func (a *Action[D, M, P, R]) Invoke(ctx context.Context, d *Dispatcher[D, M], de
 	p, ok := raw.(*P)
 	if !ok {
 		return nil, fmt.Errorf("action: action %q parameters have type %T", a.Name(), raw)
+	}
+	if p == nil {
+		return nil, fmt.Errorf("action: action %q parameters are a nil %T", a.Name(), p)
 	}
 	inner := func(ctx context.Context, inv Invocation[M]) (any, error) {
 		if v, ok := any(p).(interface{ Validate() error }); ok {

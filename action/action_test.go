@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/jackc/manifest/action"
@@ -128,7 +129,7 @@ func TestInvocationRejectsAnotherRegistryBeforeExecution(t *testing.T) {
 		t.Fatalf("Call with wrong registry = %q, %v", got, err)
 	}
 	var erased action.AnyAction[dependencies, metadata] = firstAction
-	for _, raw := range []any{&p, "wrong parameter type"} {
+	for _, raw := range []any{&p, "wrong parameter type", (*validatedParams)(nil)} {
 		if got, err := erased.Invoke(ctx, dispatcher, deps, raw); !errors.Is(err, action.ErrWrongRegistry) || got != nil {
 			t.Fatalf("Invoke with wrong registry = %v, %v", got, err)
 		}
@@ -148,6 +149,98 @@ func TestInvocationRejectsAnotherRegistryBeforeExecution(t *testing.T) {
 	got, err = firstAction.Call(ctx, action.NewDispatcher(&first), deps, p)
 	if err != nil || got != "first" || handlerCalls != 1 || validationCalls != 1 {
 		t.Fatalf("Call with own registry = %v, %v; handler=%d validation=%d", got, err, handlerCalls, validationCalls)
+	}
+}
+
+func TestInvokeRejectsInvalidParamsBeforeMiddleware(t *testing.T) {
+	var registry action.Registry[dependencies, metadata]
+	registry.Define(action.Definition[dependencies, metadata, params, string]{
+		Name: "echo",
+		Handler: func(_ context.Context, _ dependencies, p params) (string, error) {
+			return p.Value, nil
+		},
+	})
+	echo, _ := registry.Lookup("echo")
+	d := action.NewDispatcher(&registry, func(action.Handler[metadata]) action.Handler[metadata] {
+		return func(context.Context, action.Invocation[metadata]) (any, error) {
+			t.Fatal("invalid parameters reached middleware")
+			return nil, nil
+		}
+	})
+	for _, raw := range []any{nil, params{}, (*params)(nil)} {
+		got, err := echo.Invoke(t.Context(), d, dependencies{}, raw)
+		var validation *action.ValidationError
+		if got != nil || err == nil || errors.As(err, &validation) || !strings.Contains(err.Error(), echo.Name()) {
+			t.Errorf("Invoke with %#v = %v, %v, want nil and a caller error naming the action", raw, got, err)
+		}
+	}
+}
+
+func TestDefineRejectsNonStructParams(t *testing.T) {
+	type alias = *params
+	type namedPointer *params
+	type userID int
+	testRejectedParams[*normalizingParams](t)
+	testRejectedParams[alias](t)
+	testRejectedParams[namedPointer](t)
+	testRejectedParams[userID](t)
+	testRejectedParams[string](t)
+	testRejectedParams[[]params](t)
+	testRejectedParams[[1]params](t)
+	testRejectedParams[map[string]any](t)
+	testRejectedParams[any](t)
+}
+
+func testRejectedParams[P any](t *testing.T) {
+	t.Helper()
+	var registry action.Registry[dependencies, metadata]
+	typ := reflect.TypeFor[P]()
+	defer func() {
+		want := `action: parameter type for "echo" must be a struct, got ` + typ.String()
+		if got := recover(); got != want {
+			t.Errorf("Define with %v: panic = %v, want %q", typ, got, want)
+		}
+		if _, ok := registry.Lookup("echo"); ok {
+			t.Errorf("Define registered non-struct parameter type %v", typ)
+		}
+	}()
+	registry.Define(action.Definition[dependencies, metadata, P, string]{
+		Name:    "echo",
+		Handler: func(context.Context, dependencies, P) (string, error) { return "", nil },
+	})
+}
+
+type normalizingParams struct {
+	Value string `json:"value"`
+}
+
+func (p *normalizingParams) Validate() error {
+	p.Value = strings.TrimSpace(p.Value)
+	return nil
+}
+
+func TestHandlerReceivesNormalizedParams(t *testing.T) {
+	var registry action.Registry[dependencies, metadata]
+	echo := registry.Define(action.Definition[dependencies, metadata, normalizingParams, string]{
+		Name: "echo",
+		Handler: func(_ context.Context, _ dependencies, p normalizingParams) (string, error) {
+			return p.Value, nil
+		},
+	})
+	d := action.NewDispatcher(&registry)
+	ctx := t.Context()
+	p := normalizingParams{Value: "  typed  "}
+	if got, err := echo.Call(ctx, d, dependencies{}, p); err != nil || got != "typed" {
+		t.Errorf("Call = %q, %v", got, err)
+	}
+	if p.Value != "  typed  " {
+		t.Errorf("Call changed the caller's value to %q", p.Value)
+	}
+	if got, err := d.InvokeJSON(ctx, dependencies{}, "echo", []byte(`{"value":"  json  "}`)); err != nil || got != "json" {
+		t.Errorf("InvokeJSON = %v, %v", got, err)
+	}
+	if got, err := echo.Invoke(ctx, d, dependencies{}, &p); err != nil || got != "typed" || p.Value != "typed" {
+		t.Errorf("Invoke = %v, %v, caller's value = %q", got, err, p.Value)
 	}
 }
 

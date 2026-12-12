@@ -50,6 +50,26 @@ Inspectable declarations establish wiring and parameter mappings. Behavioral
 tests provide evidence that application handlers and policies implement their
 stated semantics; inventory metadata alone does not prove those semantics.
 
+## Action parameters
+
+The action's parameter type `P` must be a struct. Use `struct{}` for an action
+with no parameters. Both `Registry.Define` and `Catalog.Define` panic for any
+other type, including a pointer to a struct. Fields inside the struct and
+the action's result may still be pointers.
+
+Manifest checks `*P` for a `Validate() error` method inside middleware.
+Both value and pointer receivers work. Use a pointer receiver to normalize
+fields before the handler runs. For example, `func (p *Params) Validate() error`
+can trim `p.Name`. On success the handler receives the normalized value.
+A validation error skips the handler.
+
+`Call` validates a shallow copy of the caller's parameters. Assigning to
+`p.Name` leaves the caller's field unchanged, while edits to shared maps or
+slice elements can be visible to the caller. `InvokeJSON` validates the
+decoded parameters. Direct `Invoke` validates the supplied `*P` in place.
+Use `NewParams()` to allocate it. If the pointer is nil or the supplied value
+has the wrong type, `Invoke` returns an error before middleware runs.
+
 ## Requirements and installation
 
 Go 1.27.2 or later is required. Manifest uses generic methods and
