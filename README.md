@@ -12,7 +12,8 @@ Applications own their dependencies, metadata, and policy semantics.
   are explicit instances; dependencies are supplied per invocation. A
   `Catalog` finds each call's dispatcher through its dependencies, so its
   actions bind to the HTTP and MCP registries without an application wrapper.
-- `github.com/jackc/manifest/httpregistry`: HTTP routing, metadata compilation,
+- `github.com/jackc/manifest/httpregistry`: HTTP routing, optionally within
+  application-resolved zones, metadata compilation,
   per-endpoint request body limits, timeouts, cross-origin protection, and
   named rate limits, client IPs behind trusted proxies, response buffering, Cache-Control, ETags, gzip, security headers, request IDs, panic recovery, per-request
   log records, typed operation bindings, and inventories

@@ -45,12 +45,15 @@ func writeSlog(ctx context.Context, logger *slog.Logger, rec RequestRecord) {
 	if rec.ClientIP.IsValid() {
 		clientIP = rec.ClientIP.String()
 	}
-	attrs := make([]slog.Attr, 0, 12+len(rec.Attrs))
+	attrs := make([]slog.Attr, 0, 13+len(rec.Attrs))
 	attrs = append(attrs,
 		slog.String("request_id", rec.ID),
 		slog.String("http.request.method", r.Method),
 		slog.String("url.path", path),
 	)
+	if rec.Zone != "" {
+		attrs = append(attrs, slog.String("http.zone", rec.Zone))
+	}
 	if rec.Route != "" {
 		attrs = append(attrs, slog.String("http.route", rec.Route))
 	}

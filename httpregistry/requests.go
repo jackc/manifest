@@ -40,8 +40,12 @@ type RequestRecord struct {
 	// global stage rewrote the path before routing, an endpoint with secret
 	// params reports its declared path instead.
 	Path string
+	// Zone is the request's zone, as ZoneOf returns it: "" without
+	// Config.Zone, or when its resolver failed.
+	Zone string
 	// Route is the declared path of the endpoint that served the request,
-	// or "" when no endpoint matched.
+	// or "" when no endpoint matched. With zones, Zone tells apart endpoints
+	// that share a path.
 	Route string
 	// Status is the final status sent: 200 when the handler wrote nothing,
 	// 0 when no response was sent (a hijack, or a panic that aborted the
@@ -84,6 +88,7 @@ type requestState struct {
 	conn        *http.ResponseController // the server's writer, for deadlines
 	id          string
 	clientIP    netip.Addr
+	zone        string // guarded by mu; set before the global stages run
 	matched     string
 	path        string         // the escaped path to report, secrets masked
 	policy      ResponsePolicy // the entered endpoint's, or the registry default
@@ -154,8 +159,8 @@ func SetLogPanic(ctx context.Context, value any, stack []byte) {
 }
 
 // serveRequests wraps every request before the global stages: it assigns the
-// request ID, wraps the response writer, recovers panics, and reports the
-// finished request.
+// request ID, wraps the response writer, recovers panics, resolves the zone,
+// and reports the finished request.
 func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 	cfg := r.cfg
 	timedOutResponse := cfg.TimedOut
@@ -233,6 +238,7 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 				ID:                id,
 				ClientIP:          st.clientIP,
 				Path:              st.path,
+				Zone:              st.zone,
 				Route:             st.matched,
 				Status:            status,
 				Bytes:             rw.bytes,
@@ -269,7 +275,14 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 			}
 		}()
 
-		next.ServeHTTP(rw, req.WithContext(ctx))
+		served := req.WithContext(ctx)
+		if cfg.Zone != nil {
+			var ok bool
+			if served, ok = cfg.Zone.resolveZone(rw, served, st); !ok {
+				return
+			}
+		}
+		next.ServeHTTP(rw, served)
 	})
 }
 

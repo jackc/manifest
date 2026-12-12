@@ -29,8 +29,14 @@ type Condition struct {
 }
 
 type Spec[M any] struct {
-	Method   string     `json:"method"` // a GET endpoint also serves HEAD
-	Path     string     `json:"path"`
+	Method string `json:"method"` // a GET endpoint also serves HEAD
+	Path   string `json:"path"`
+	// Zones lists the zones the endpoint answers in. It is required, and
+	// only allowed, when Config.Zone is set, and each must be one the
+	// resolver declares. There is no wildcard: an endpoint that answers
+	// everywhere lists every zone, so the inventory shows where each
+	// endpoint answers and a new zone inherits none.
+	Zones    []string   `json:"zones,omitempty"`
 	Metadata M          `json:"metadata"`
 	When     *Condition `json:"when,omitzero"`
 	// Request and Response override the registry's Config.Request and
@@ -78,6 +84,7 @@ type Inventory[M any] struct {
 	ClientIP    ClientIPConfig   `json:"client_ip"`
 	CrossOrigin CrossOriginEntry `json:"cross_origin"`
 	RateLimit   RateLimitEntry   `json:"rate_limit"`
+	Zone        *ZoneEntry       `json:"zone,omitzero"`      // nil: a single zone
 	Unmatched   *UnmatchedEntry  `json:"unmatched,omitzero"` // nil: ServeMux's plain 404 and 405
 	Endpoints   []Entry[M]       `json:"endpoints"`
 }
@@ -89,6 +96,9 @@ type Config struct {
 	// run inside the registry's own request handling, so they see the
 	// request ID and their panics are recovered.
 	Stages []Stage
+	// Zone, when set, routes each request among its zone's endpoints: see
+	// ZoneResolver. Nil keeps a single zone.
+	Zone *ZoneResolver
 	// Unmatched, when set, handles requests that no enabled endpoint
 	// matches. Nil keeps ServeMux's plain 404 and 405.
 	Unmatched *Unmatched
@@ -143,8 +153,9 @@ type UnmatchedEntry struct {
 	Response ResponsePolicy `json:"response"`
 }
 
-// Unmatched answers requests that match no enabled endpoint. Allowed lists
-// the methods enabled at the request's path in a fixed order (GET, HEAD,
+// Unmatched answers requests that match no enabled endpoint in their zone.
+// Allowed lists the methods enabled at the request's path in that zone, in a
+// fixed order (GET, HEAD,
 // POST, PUT, PATCH, DELETE, CONNECT, OPTIONS, TRACE), HEAD included wherever
 // GET is: empty means no endpoint has that path, otherwise the method is
 // unsupported or unknown.
@@ -204,13 +215,10 @@ type Registry[M any] struct {
 	cfg      Config
 	cross    crossOrigin
 	limits   rateLimits
-	// mux serves enabled endpoints. declared holds every pattern, disabled
-	// ones too, so a conflict panics whichever conditions are enabled.
-	mux      *http.ServeMux
-	declared *http.ServeMux
-	patterns map[string]bool // patterns installed on mux
-	entries  []Entry[M]
-	handler  http.Handler
+	// routes holds each zone's endpoints, under "" without Config.Zone.
+	routes  map[string]*zoneRoutes
+	entries []Entry[M]
+	handler http.Handler
 }
 
 // New requires an explicit metadata compiler, even when metadata is descriptive
@@ -252,19 +260,19 @@ func New[M any](compiler Compiler[M], cfg Config) *Registry[M] {
 		c := *l
 		cfg.Log = &c
 	}
+	zone, routes := resolveZones(cfg.Zone)
+	cfg.Zone = zone
 	return &Registry[M]{
 		compiler: compiler,
 		cfg:      cfg,
 		cross:    cross,
 		limits:   limits,
-		mux:      http.NewServeMux(),
-		declared: http.NewServeMux(),
-		patterns: map[string]bool{},
+		routes:   routes,
 	}
 }
 
 // Handle registers an endpoint. Its method and path become a net/http.ServeMux
-// pattern; see pathPattern for the path rules.
+// pattern in each of its zones; see pathPattern for the path rules.
 func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 	if r.handler != nil {
 		panic("httpregistry: registration is frozen")
@@ -279,11 +287,22 @@ func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 		panic("httpregistry: unsupported HTTP method")
 	}
 	pattern := spec.Method + " " + pathPattern(spec.Path)
+	// The registry keeps its own copy, so the zones it validates, installs,
+	// and inventories stay the same whatever the caller does with its slice.
+	spec.Zones = slices.Clone(spec.Zones)
+	zones := r.specZones(spec)
 	// ServeMux rejects duplicate and ambiguous patterns. Checking every
 	// declaration here, before the compiler runs, reports the conflict for
-	// the declaration that causes it.
-	if err := handlePattern(r.declared, pattern, http.NotFoundHandler()); err != nil {
-		panic(fmt.Sprintf("httpregistry: %s %s: %v", spec.Method, spec.Path, err))
+	// the declaration that causes it. Zones route separately, so only
+	// declarations that share a zone can conflict.
+	for _, zone := range zones {
+		if err := handlePattern(r.routes[zone].declared, pattern, http.NotFoundHandler()); err != nil {
+			in := ""
+			if zone != "" {
+				in = " in zone " + zone
+			}
+			panic(fmt.Sprintf("httpregistry: %s %s%s: %v", spec.Method, spec.Path, in, err))
+		}
 	}
 	if ep.description.Binding != nil && !sameStrings(params, ep.pathParams) {
 		panic("httpregistry: route placeholders and binding path inputs differ")
@@ -298,7 +317,14 @@ func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 	spec.Request = resolveRequest(spec.Request, r.cfg.Request)
 	r.limits.check(spec.Request.RateLimits)
 	spec.Response = resolveResponse(spec.Response, r.cfg.Response)
-	stages, err := r.compiler(spec)
+	// The compiler gets its own zones, secret params, and rate limit names,
+	// so it cannot change where the endpoint is installed, which limits
+	// meter it, or what the inventory reports.
+	compiled := spec
+	compiled.Zones = slices.Clone(spec.Zones)
+	compiled.SecretParams = slices.Clone(spec.SecretParams)
+	compiled.Request = spec.Request.clone()
+	stages, err := r.compiler(compiled)
 	if err != nil {
 		panic(fmt.Sprintf("httpregistry: %s %s: %v", spec.Method, spec.Path, err))
 	}
@@ -313,10 +339,15 @@ func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 		if handler == nil {
 			panic("httpregistry: handler factory returned nil")
 		}
-		// declared accepted the pattern alongside every other declaration,
-		// and mux holds a subset of them, so this cannot fail.
-		r.mux.Handle(pattern, r.endpoint(spec.Path, secrets, spec.Request, spec.Response, wrap(r.limits.wrap(spec.Request.RateLimits, handler), stages)))
-		r.patterns[pattern] = true
+		// One handler serves every zone the endpoint answers in. Each
+		// zone's declared accepted the pattern alongside every other
+		// declaration, and its mux holds a subset of them, so this cannot
+		// fail.
+		h := r.endpoint(spec.Path, secrets, spec.Request, spec.Response, wrap(r.limits.wrap(spec.Request.RateLimits, handler), stages))
+		for _, zone := range zones {
+			r.routes[zone].mux.Handle(pattern, h)
+			r.routes[zone].patterns[pattern] = true
+		}
 	}
 	r.entries = append(r.entries, Entry[M]{
 		Spec:        spec,
@@ -333,11 +364,19 @@ func (r *Registry[M]) Handler() http.Handler {
 			// A method-less "/" is less specific than every endpoint pattern,
 			// so it receives exactly the requests that would otherwise get
 			// ServeMux's 404 or 405.
-			r.mux.Handle("/", r.endpoint("", nil, u.Request, u.Response, r.limits.wrap(u.Request.RateLimits, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				u.Handle(w, req, r.allowedMethods(req))
-			}))))
+			for _, routes := range r.routes {
+				routes.mux.Handle("/", r.endpoint("", nil, u.Request, u.Response, r.limits.wrap(u.Request.RateLimits, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					u.Handle(w, req, routes.allowedMethods(req))
+				}))))
+			}
 		}
-		r.handler = r.serveRequests(wrap(r.mux, r.cfg.Stages))
+		// serveRequests answers a request whose zone did not resolve, so
+		// every request that gets here has a declared zone, or "" when the
+		// registry has no resolver.
+		route := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			r.routes[ZoneOf(req)].mux.ServeHTTP(w, req)
+		})
+		r.handler = r.serveRequests(wrap(route, r.cfg.Stages))
 	}
 	return r.handler
 }
@@ -398,10 +437,11 @@ func enter(path string, secrets *secretPath, timeout time.Duration, policy Respo
 
 var methods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "CONNECT", "OPTIONS", "TRACE"}
 
-// allowedMethods asks the mux which endpoint, if any, would serve the request
-// under each method, skipping the unmatched catch-all. A method that ServeMux
-// would redirect to an endpoint counts, as it does in ServeMux's own Allow.
-func (r *Registry[M]) allowedMethods(req *http.Request) []string {
+// allowedMethods asks the zone's mux which endpoint, if any, would serve the
+// request under each method, skipping the unmatched catch-all. A method that
+// ServeMux would redirect to an endpoint counts, as it does in ServeMux's own
+// Allow.
+func (r *zoneRoutes) allowedMethods(req *http.Request) []string {
 	allowed := []string{}
 	probe := req.Clone(req.Context())
 	for _, m := range methods {
@@ -413,7 +453,8 @@ func (r *Registry[M]) allowedMethods(req *http.Request) []string {
 	return allowed
 }
 
-// Inventory returns sorted copies of library-owned descriptions. Metadata is
+// Inventory returns copies of library-owned descriptions, sorted by path,
+// method, and zones. Metadata is
 // copied by value: callers must treat any referenced application data as immutable.
 // Disabled entries describe the stages that would be installed if enabled.
 func (r *Registry[M]) Inventory() Inventory[M] {
@@ -421,6 +462,7 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 	for i := range entries {
 		e := &entries[i]
 		e.Stages = slices.Clone(e.Stages)
+		e.Zones = slices.Clone(e.Zones)
 		e.Request = e.Request.clone()
 		e.Gaps = slices.Clone(e.Gaps)
 		e.SecretParams = slices.Clone(e.SecretParams)
@@ -439,10 +481,13 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		if n := strings.Compare(a.Path, b.Path); n != 0 {
 			return n
 		}
-		return strings.Compare(a.Method, b.Method)
+		if n := strings.Compare(a.Method, b.Method); n != 0 {
+			return n
+		}
+		return slices.Compare(a.Zones, b.Zones)
 	})
 	inventory := Inventory[M]{
-		SchemaVersion:       11,
+		SchemaVersion:       12,
 		DefaultRequest:      r.cfg.Request.clone(),
 		DefaultResponse:     r.cfg.Response,
 		ResponseBufferBytes: r.cfg.ResponseBufferBytes,
@@ -462,6 +507,12 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 	}
 	if r.cfg.TimedOut != nil {
 		inventory.TimedOut = "custom"
+	}
+	if z := r.cfg.Zone; z != nil {
+		inventory.Zone = &ZoneEntry{Name: z.Name, Zones: slices.Clone(z.Zones), Failed: "default"}
+		if z.Failed != nil {
+			inventory.Zone.Failed = "custom"
+		}
 	}
 	if u := r.cfg.Unmatched; u != nil {
 		inventory.Unmatched = &UnmatchedEntry{Name: u.Name, Stages: stageNames(r.cfg.Stages), Request: u.Request.clone(), Response: u.Response}

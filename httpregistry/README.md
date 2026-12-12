@@ -7,7 +7,8 @@ of Manifest and imports neither application code nor the `action` package. It ca
 ## Reading the source
 
 - `registry.go` owns configuration, registration, metadata compilation,
-  routing, and inventory.
+  routing, and inventory. `zone.go` holds the zone resolver and each zone's
+  routes.
 - `requests.go` wraps every request: request ID, panic recovery, and the
   per-request record. `response.go` is the response writer it installs, and
   `slog.go` is `SlogLog`, the ready-made record writer. `clientip.go`
@@ -103,6 +104,56 @@ requests and redirects. Unlike `r.Pattern`, it reaches stages whose request an
 inner stage replaced with `WithContext`. `RequestRecord.Route` holds the same
 value.
 
+### Zones
+
+A registry normally matches a request on its method and path alone, so a path
+is one endpoint. An application that serves several kinds of site from one
+server, such as a staff site and its tenants' sites, can set `Config.Zone`, a
+`ZoneResolver{Name, Zones, Resolve, Failed}`. The resolver names the zone of
+every request, and the request then matches only that zone's endpoints. The
+registry gives zones no meaning: `Resolve` might read the host, or a header a
+trusted proxy sets.
+
+- `Zones` declares every zone `Resolve` can return. Every request has exactly
+  one. An application that turns some requests away declares a zone for them
+  and registers the few endpoints, if any, that answer there.
+- `Spec.Zones` lists the zones an endpoint answers in. It is required when
+  `Config.Zone` is set and refused when it is not. There is no wildcard: an
+  endpoint that answers everywhere lists every zone, so the inventory shows
+  where each endpoint answers and a new zone inherits none.
+- The same method and path may be a different endpoint in each zone. Duplicate
+  and ambiguous routes are rejected among the declarations that share a zone,
+  disabled ones included.
+- An endpoint in several zones is compiled and built once, and one handler
+  serves all of them. A rate limit's buckets are shared by every endpoint
+  that names it, whatever the zone; a `RateLimitKey` that returns `ZoneOf(r)`
+  gives each zone its own.
+- An unmatched request is answered from its own zone's endpoints: a path
+  that only another zone serves is not found, and `Allow`, or the unmatched
+  handler's allowed methods, lists only the zone's methods.
+
+`Resolve` returns the zone and, optionally, a request made with
+`r.WithContext` to serve in the original's place, which carries values such
+as the tenant it found to stages and handlers. It runs once per request,
+unmatched ones included, inside the registry's request handling and before
+the global stages, so they can depend on the zone. No rate limit, endpoint
+timeout, or body limit applies yet: keep it cheap, cache what it looks up,
+and do not read the body.
+
+When `Resolve` returns an error, an undeclared zone, or a request that lost
+the registry's context, no stage or endpoint runs. `Failed` writes the
+response, or the registry writes a plain-text 500, under `Config.Response`'s
+policy. The error becomes the record's `Err`, and the record has no zone or
+route. A panic in `Resolve` is recovered like any other.
+
+`ZoneOf(r)` returns the request's zone. It reads the registry's request
+state, as `MatchedPath` does, so it also answers for the request that
+`Config.Recovered` and `Config.TimedOut` receive, which is the request as the
+registry received it, without the context values `Resolve` added. A
+`Config.Log` writer reads `RequestRecord.Zone` instead: the record's
+`Request` does not carry the registry's context, so `ZoneOf` returns `""`
+for it.
+
 There are no mounts. A protocol served at one URL, such as MCP's Streamable
 HTTP transport, is an endpoint for each method it accepts.
 
@@ -123,10 +174,12 @@ stages run, whatever the configuration. It:
 3. installs one response writer for every stage and handler, matched or not.
    It records the status and body size and holds or streams the response as
    the response policy says (see [Request and response policies](#request-and-response-policies));
-4. recovers panics from global stages, endpoint stages, handlers, and the
-   unmatched handler;
-5. sets the request's deadlines (see [Timeouts](#timeouts));
-6. passes a `RequestRecord` to `Config.Log`, if set, once the request finishes.
+4. recovers panics from the zone resolver, global stages, endpoint stages,
+   handlers, and the unmatched handler;
+5. resolves the request's zone, when `Config.Zone` is set (see
+   [Zones](#zones));
+6. sets the request's deadlines (see [Timeouts](#timeouts));
+7. passes a `RequestRecord` to `Config.Log`, if set, once the request finishes.
 
 ### The record
 
@@ -139,6 +192,7 @@ context and a `RequestRecord`:
 | `ID` | the request ID |
 | `ClientIP` | the client's address, as `ClientIP(ctx)` returns it |
 | `Path` | the escaped path, never the query string, with the endpoint's `SecretParams` masked; the declared path when a global stage rewrote the URL before routing, if the endpoint has secrets |
+| `Zone` | the request's zone, as `ZoneOf` returns it; empty without `Config.Zone` or when its resolver failed |
 | `Route` | the declared path of the endpoint that served it; empty when unmatched |
 | `Status` | the final status sent; 200 when the handler wrote nothing; 0 when none was sent |
 | `Bytes` | body bytes sent, after any compression; 0 for `HEAD` |
@@ -201,6 +255,7 @@ that writes one record per request:
 | `request_id` | the request ID |
 | `http.request.method` | the method |
 | `url.path` | `RequestRecord.Path`: the escaped path with secret parameters masked, never the query string |
+| `http.zone` | the zone, when the request has one |
 | `http.route` | the route, when matched |
 | `client.ip` | `RequestRecord.ClientIP`, or `RemoteAddr` when that is not an IP address |
 | `user_agent.original` | the `User-Agent` header |
@@ -731,11 +786,14 @@ described only as custom: the inventory does not see which rules it applies.
 
 ## Evidence and boundaries
 
-`Inventory()` returns a versioned snapshot sorted by path and method. Each entry
-contains full metadata, activation, effective ordered stages, target kind,
+`Inventory()` returns a versioned snapshot sorted by path, method, and zones.
+Each entry
+contains full metadata, its `zones` when the registry has them, activation, effective ordered stages, target kind,
 executable binding details where available, explicit inspection gaps, and its
 resolved `request` and `response` policies. When an unmatched handler is set,
-`unmatched` gives its name, stages, and policies. At the top level,
+`unmatched` gives its name, stages, and policies. When a zone resolver is
+set, `zone` gives its name, its zones in declared order, and whether `failed`
+is `default` or `custom`. At the top level,
 `default_request`, `default_response`, and `response_buffer_bytes` report the
 resolved defaults, `request_log` names `Config.Log` (absent when there is
 none), `recovered` and `timed_out` are `default` or `custom`, `request_id` reports
@@ -748,7 +806,7 @@ included, with its key, limit, `per_seconds`, burst, `on_error`, and `store`
 (`memory` or `custom`); the names of `RateLimitConfig.Keys`; whether
 `rejected` is `default` or `custom`, and `client_ipv6_prefix`, the prefix length
 by which `KeyClientIP` groups IPv6 clients. An endpoint lists its
-`secret_params` when it has any. The schema version is 11.
+`secret_params` when it has any. The schema version is 12.
 
 The registry establishes installed dispatch and wrapper construction. A binding
 establishes parameter mapping and its direct operation handle. Wrapper names,
@@ -774,6 +832,11 @@ request IDs and trusted incoming IDs, record contents, `SlogLog`'s attributes
 and levels, panics before and after the response starts, in global stages,
 after a hijack, and without a log, custom recovery responses, the response
 writer's optional interfaces, and the request configuration in the inventory.
+Zone tests cover one path served by a different endpoint in each zone,
+`Allow` and the unmatched handler's methods per zone, conflicts within and
+across zones, zone declarations, the resolver's order, context values,
+failures, and panic, endpoints built once for several zones, a rate limit
+keyed by zone, and zones in the record, `SlogLog`, and the inventory.
 Response tests cover buffering, discarding a partial body on a panic, sending
 early on a flush or a full buffer, streaming endpoints and `ReadFrom`, hijacks
 after buffering, each `Cache-Control` mode, content and handler ETags,

@@ -447,3 +447,18 @@ func TestRateLimitConfigPanics(t *testing.T) {
 		r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/", Request: httpregistry.RequestPolicy{RateLimits: []string{"api"}}}, okHandler)
 	})
 }
+
+func TestRateLimitNamesAreCopiedForTheCompiler(t *testing.T) {
+	r := httpregistry.New(func(spec httpregistry.Spec[metadata]) ([]httpregistry.Stage, error) {
+		spec.Request.RateLimits[0] = "undeclared"
+		return nil, nil
+	}, httpregistry.Config{RateLimit: httpregistry.RateLimitConfig{
+		Limits: []httpregistry.RateLimit{{Name: "once", Key: httpregistry.KeyGlobal, Limit: 1, Per: time.Hour}},
+	}})
+	r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/a", Request: httpregistry.RequestPolicy{RateLimits: []string{"once"}}},
+		httpregistry.Custom(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})))
+	h := r.Handler()
+	require.Equal(t, 200, request(h, "GET", "/a", "").Code)
+	require.Equal(t, 429, request(h, "GET", "/a", "").Code, "the declared limit still meters the endpoint")
+	require.Equal(t, []string{"once"}, r.Inventory().Endpoints[0].Request.RateLimits)
+}
