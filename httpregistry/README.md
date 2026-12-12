@@ -58,8 +58,9 @@ Invalid registrations and binding plans panic at construction, like the action
 catalog's invalid definitions. Duplicate or ambiguous routes, invalid stages,
 and late registration are rejected. Routes are checked against every
 declaration, disabled ones included, so a conflict fails whichever conditions
-are enabled. A named
-`Condition` controls both installation and the inventory's `enabled` field.
+are enabled. Registration snapshots the named `Condition` for both installation
+and the inventory's `enabled` field. The compiler and each inventory reader get
+independent copies of that condition.
 Disabled declarations remain in the inventory, with their prospective stages.
 
 Requests that match no enabled endpoint get `ServeMux`'s plain 404, or 405
@@ -81,19 +82,9 @@ subtree. Placeholder values are decoded, so an encoded slash (`%2F`) reaches
 the handler as `/` while still matching within one segment. Read them with
 `PathParam`, which is `r.PathValue`.
 
-`Spec.SecretParams` names placeholders whose values are credentials, such as
-the token in `/feeds/{id}/{token}` or a password-reset link. Request logs never
-see those values: `RequestRecord.Path`, which `SlogLog` and the default panic
-report log, shows the placeholder in their place (`/feeds/7/{token}`). A secret
-`{name...}` replaces the whole rest of the path. Each name must be a
-placeholder in the path, once; anything else panics at registration, disabled
-declarations included. The inventory lists them as `secret_params`.
-Requests no endpoint matched, including `ServeMux`'s redirects of unclean
-paths, have no declaration to consult and keep their path as received.
-
-Otherwise `ServeMux` behavior applies unchanged. A `GET` endpoint also serves
-`HEAD`, running the same stages and handler, with the body discarded by the
-server; an explicit `HEAD` endpoint takes precedence. Unclean paths such as
+A `GET` endpoint also serves `HEAD` with the same stages and handler.
+The server discards the body. An explicit `HEAD` endpoint takes precedence.
+Unclean paths such as
 `/a/../b`, and the bare parent of a `{name...}` path (`/files` for
 `/files/{name...}`), are redirected with 307 before any endpoint stage runs.
 
@@ -103,6 +94,32 @@ served by a `GET` endpoint names that endpoint. It is empty for unmatched
 requests and redirects. Unlike `r.Pattern`, it reaches stages whose request an
 inner stage replaced with `WithContext`. `RequestRecord.Route` holds the same
 value.
+
+### Paths in request logs
+
+`SlogLog` and the default panic report use `RequestRecord.Path`. It excludes
+the query string. On a matched endpoint, `Spec.SecretParams` names placeholders
+whose values are credentials, such as the token in `/feeds/{id}/{token}`.
+The record shows `/feeds/7/{token}` even if the endpoint returns 404. A secret
+`{name...}` masks the rest of the path. If a stage rewrites the path before
+routing, an endpoint with secrets reports its declared path. Unknown or
+repeated secret names panic at registration, including on disabled declarations.
+
+When routing selects no endpoint, `Config.UnmatchedPathPolicy` controls
+`Path` for 404s, 405s, redirects, and responses from `Config.Unmatched`.
+`Route` stays empty. The policy applies across all zones, and even disabled
+declarations count toward the default.
+
+| Policy | No declaration has secrets | Any declaration has secrets |
+|---|---|---|
+| `UnmatchedPathAuto` (zero value) | Escaped path | `[redacted]` |
+| `UnmatchedPathLog` | Escaped path | Escaped path |
+| `UnmatchedPathRedact` | `[redacted]` | `[redacted]` |
+
+Opting into `UnmatchedPathLog` can expose credentials on a mistyped URL,
+a disabled endpoint, or a request using the wrong method. If a zone resolver
+or global stage ends a request **before routing**, the path is always
+`[redacted]` when any declaration has secrets, even with `UnmatchedPathLog`.
 
 ### Zones
 
@@ -199,7 +216,7 @@ from `rec.Zone`. The `RequestRecord` contains the following fields.
 | `Request` | the request as the registry received it |
 | `ID` | the request ID |
 | `ClientIP` | the client's address, as `ClientIP(ctx)` returns it |
-| `Path` | the escaped path, never the query string, with the endpoint's `SecretParams` masked; the declared path when a global stage rewrote the URL before routing, if the endpoint has secrets |
+| `Path` | the escaped path with secrets masked, the declared path, or `[redacted]` (see [Paths in request logs](#paths-in-request-logs)) |
 | `Zone` | the request's zone, as `ZoneOf` returns it; empty without `Config.Zone` or when its resolver failed |
 | `Route` | the declared path of the endpoint that served it; empty when unmatched |
 | `Status` | the final status sent; 200 when the handler wrote nothing; 0 when none was sent |
@@ -218,9 +235,11 @@ from `rec.Zone`. The `RequestRecord` contains the following fields.
 Pass the registry's request context or one derived from it. They do nothing
 for unrelated contexts. Values added after the handler returns are lost.
 
-A custom writer logs `Path`, not `Request.URL`, so that secret parameters stay
-out of its output. Nothing reads or buffers the request body. Any logger can write the record; the
-registry's only tie to `log/slog` is the `slog.Attr` type of `Attrs`.
+Custom writers should log `Path`. The original `Request.URL` can contain
+credentials, as can application-supplied attributes, errors, and panic values.
+Reverse proxies have their own logging policies. Recording a request
+doesn't read or buffer its body. Any logger can write the record.
+`Attrs` uses the `slog.Attr` type from `log/slog`.
 
 ### Panics
 
@@ -266,7 +285,7 @@ that writes one record per request:
 | `msg` | `GET /items/7 => HTTP 200 (1.2ms)`, with `RequestRecord.Path` |
 | `request_id` | the request ID |
 | `http.request.method` | the method |
-| `url.path` | `RequestRecord.Path`: the escaped path with secret parameters masked, never the query string |
+| `url.path` | `RequestRecord.Path`, including `[redacted]` when the path is withheld |
 | `http.zone` | the zone, when the request has one |
 | `http.route` | the route, when matched |
 | `client.ip` | `RequestRecord.ClientIP`, or `RemoteAddr` when that is not an IP address |
@@ -835,8 +854,9 @@ resolved `request` and `response` policies. When an unmatched handler is set,
 set, `zone` gives its name, its zones in declared order, and whether `failed`
 is `default` or `custom`. At the top level,
 `default_request`, `default_response`, and `response_buffer_bytes` report the
-resolved defaults, `request_log` names `Config.Log` (absent when there is
-none), `recovered` and `timed_out` are `default` or `custom`, `request_id` reports
+resolved defaults. `request_log` names `Config.Log` (absent when there is
+none). `unmatched_path_policy` gives the resolved policy (`log` or `redact`).
+`recovered` and `timed_out` are `default` or `custom`, `request_id` reports
 `Config.RequestID`, `client_ip` reports `Config.ClientIP`'s trusted proxies,
 and `cross_origin` reports `Config.CrossOrigin`'s trusted origins and whether
 `denied` is `default` or `custom`. A request policy's `timeout` is a string,
@@ -846,7 +866,7 @@ included, with its key, limit, `per_seconds`, burst, `on_error`, and `store`
 (`memory` or `custom`); the names of `RateLimitConfig.Keys`; whether
 `rejected` is `default` or `custom`, and `client_ipv6_prefix`, the prefix length
 by which `KeyClientIP` groups IPv6 clients. An endpoint lists its
-`secret_params` when it has any. The schema version is 12.
+`secret_params` when it has any. The schema version is 13.
 
 The registry establishes installed dispatch and wrapper construction. A binding
 establishes parameter mapping and its direct operation handle. Wrapper names,

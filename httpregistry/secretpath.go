@@ -6,6 +6,31 @@ import (
 	"strings"
 )
 
+// UnmatchedPathPolicy controls RequestRecord.Path when routing selects no
+// endpoint, including redirects and requests served by Config.Unmatched.
+type UnmatchedPathPolicy string
+
+const (
+	// UnmatchedPathAuto redacts if any declaration in any zone has
+	// SecretParams, even a disabled one. Otherwise it logs the escaped path.
+	UnmatchedPathAuto UnmatchedPathPolicy = ""
+	// UnmatchedPathLog logs the escaped path. This can expose credentials
+	// in mistyped URLs and requests made with the wrong method.
+	UnmatchedPathLog UnmatchedPathPolicy = "log"
+	// UnmatchedPathRedact replaces the path with "[redacted]".
+	UnmatchedPathRedact UnmatchedPathPolicy = "redact"
+)
+
+func (r *Registry[M]) unmatchedPathPolicy() UnmatchedPathPolicy {
+	if r.cfg.UnmatchedPathPolicy != UnmatchedPathAuto {
+		return r.cfg.UnmatchedPathPolicy
+	}
+	if r.hasSecretParams {
+		return UnmatchedPathRedact
+	}
+	return UnmatchedPathLog
+}
+
 // secretPath masks an endpoint's SecretParams in request paths. Placeholders
 // are whole segments and ServeMux splits the escaped path before decoding,
 // so the segments of a matched path line up with the declared path's.

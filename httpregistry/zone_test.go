@@ -429,7 +429,7 @@ func TestZoneInventory(t *testing.T) {
 	r.Handle(zoned("GET", "/users", "shop", "other"), says("x"))
 	r.Handle(zoned("GET", "/health", "staff", "shop", "other"), says("x"))
 	inv := r.Inventory()
-	require.Equal(t, 12, inv.SchemaVersion)
+	require.Equal(t, 13, inv.SchemaVersion)
 	var order []string
 	for _, e := range inv.Endpoints {
 		order = append(order, fmt.Sprint(e.Method, " ", e.Path, " ", e.Zones))

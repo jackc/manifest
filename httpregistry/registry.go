@@ -46,9 +46,23 @@ type Spec[M any] struct {
 	Request  RequestPolicy  `json:"request"`
 	Response ResponsePolicy `json:"response"`
 	// SecretParams names placeholders whose values are credentials, such as
-	// a token in a feed URL. RequestRecord.Path, and so every request log,
-	// shows the placeholder instead of the value.
+	// a token in a feed URL. When this endpoint matches, RequestRecord.Path
+	// shows each secret's placeholder in place of its value. See also
+	// Config.UnmatchedPathPolicy.
 	SecretParams []string `json:"secret_params,omitempty"`
+}
+
+// clone copies the registry-owned parts of a declaration for the compiler
+// and inventory readers. Application metadata is copied by value.
+func (s Spec[M]) clone() Spec[M] {
+	s.Zones = slices.Clone(s.Zones)
+	s.SecretParams = slices.Clone(s.SecretParams)
+	s.Request = s.Request.clone()
+	if s.When != nil {
+		c := *s.When
+		s.When = &c
+	}
+	return s
 }
 
 type Description struct {
@@ -74,6 +88,8 @@ type Inventory[M any] struct {
 	ResponseBufferBytes int64          `json:"response_buffer_bytes"`
 	// RequestLog names Config.Log; empty when requests are not logged.
 	RequestLog string `json:"request_log,omitempty"`
+	// UnmatchedPathPolicy is resolved to "log" or "redact".
+	UnmatchedPathPolicy UnmatchedPathPolicy `json:"unmatched_path_policy"`
 	// Recovered is "default" for the plain-text 500, "custom" for
 	// Config.Recovered.
 	Recovered string `json:"recovered"`
@@ -105,6 +121,11 @@ type Config struct {
 	// Log receives one record per finished request. Nil logs nothing; a
 	// recovered panic is then logged to slog.Default.
 	Log *RequestLog
+	// UnmatchedPathPolicy controls the path in request records and default
+	// panic reports when no endpoint matches. The zero value is
+	// UnmatchedPathAuto. If any declaration has SecretParams, responses
+	// before routing always redact the path, even with UnmatchedPathLog.
+	UnmatchedPathPolicy UnmatchedPathPolicy
 	// Recovered writes the response to a panic that happens before the
 	// response starts. Nil writes a plain-text 500. If it writes nothing,
 	// the status is 500.
@@ -216,9 +237,10 @@ type Registry[M any] struct {
 	cross    crossOrigin
 	limits   rateLimits
 	// routes holds each zone's endpoints, under "" without Config.Zone.
-	routes  map[string]*zoneRoutes
-	entries []Entry[M]
-	handler http.Handler
+	routes          map[string]*zoneRoutes
+	entries         []Entry[M]
+	handler         http.Handler
+	hasSecretParams bool
 }
 
 // New requires an explicit metadata compiler, even when metadata is descriptive
@@ -226,6 +248,11 @@ type Registry[M any] struct {
 func New[M any](compiler Compiler[M], cfg Config) *Registry[M] {
 	if compiler == nil {
 		panic("httpregistry: metadata compiler is required")
+	}
+	switch cfg.UnmatchedPathPolicy {
+	case UnmatchedPathAuto, UnmatchedPathLog, UnmatchedPathRedact:
+	default:
+		panic(fmt.Sprintf("httpregistry: invalid unmatched path policy %q", cfg.UnmatchedPathPolicy))
 	}
 	validateStages(cfg.Stages)
 	cfg.Stages = slices.Clone(cfg.Stages)
@@ -317,14 +344,7 @@ func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 	spec.Request = resolveRequest(spec.Request, r.cfg.Request)
 	r.limits.check(spec.Request.RateLimits)
 	spec.Response = resolveResponse(spec.Response, r.cfg.Response)
-	// The compiler gets its own zones, secret params, and rate limit names,
-	// so it cannot change where the endpoint is installed, which limits
-	// meter it, or what the inventory reports.
-	compiled := spec
-	compiled.Zones = slices.Clone(spec.Zones)
-	compiled.SecretParams = slices.Clone(spec.SecretParams)
-	compiled.Request = spec.Request.clone()
-	stages, err := r.compiler(compiled)
+	stages, err := r.compiler(spec.clone())
 	if err != nil {
 		panic(fmt.Sprintf("httpregistry: %s %s: %v", spec.Method, spec.Path, err))
 	}
@@ -348,6 +368,9 @@ func (r *Registry[M]) Handle(spec Spec[M], ep Endpoint) {
 			r.routes[zone].mux.Handle(pattern, h)
 			r.routes[zone].patterns[pattern] = true
 		}
+	}
+	if secrets != nil {
+		r.hasSecretParams = true
 	}
 	r.entries = append(r.entries, Entry[M]{
 		Spec:        spec,
@@ -374,7 +397,14 @@ func (r *Registry[M]) Handler() http.Handler {
 		// every request that gets here has a declared zone, or "" when the
 		// registry has no resolver.
 		route := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			r.routes[ZoneOf(req)].mux.ServeHTTP(w, req)
+			var zone string
+			if st := stateOf(req.Context()); st != nil {
+				st.mu.Lock()
+				st.routed = true
+				zone = st.zone
+				st.mu.Unlock()
+			}
+			r.routes[zone].mux.ServeHTTP(w, req)
 		})
 		r.handler = r.serveRequests(wrap(route, r.cfg.Stages))
 	}
@@ -461,15 +491,9 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 	entries := slices.Clone(r.entries)
 	for i := range entries {
 		e := &entries[i]
+		e.Spec = e.Spec.clone()
 		e.Stages = slices.Clone(e.Stages)
-		e.Zones = slices.Clone(e.Zones)
-		e.Request = e.Request.clone()
 		e.Gaps = slices.Clone(e.Gaps)
-		e.SecretParams = slices.Clone(e.SecretParams)
-		if e.When != nil {
-			c := *e.When
-			e.When = &c
-		}
 		if e.Binding != nil {
 			b := *e.Binding
 			b.Inputs = slices.Clone(b.Inputs)
@@ -487,10 +511,11 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 		return slices.Compare(a.Zones, b.Zones)
 	})
 	inventory := Inventory[M]{
-		SchemaVersion:       12,
+		SchemaVersion:       13,
 		DefaultRequest:      r.cfg.Request.clone(),
 		DefaultResponse:     r.cfg.Response,
 		ResponseBufferBytes: r.cfg.ResponseBufferBytes,
+		UnmatchedPathPolicy: r.unmatchedPathPolicy(),
 		Recovered:           "default",
 		TimedOut:            "default",
 		RequestID:           r.cfg.RequestID,

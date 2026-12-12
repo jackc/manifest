@@ -41,7 +41,8 @@ type RequestRecord struct {
 	// of the endpoint's Spec.SecretParams replaced by their placeholders,
 	// such as "/feeds/7/{token}". Log it rather than Request.URL. When a
 	// global stage rewrote the path before routing, an endpoint with secret
-	// params reports its declared path instead.
+	// params reports its declared path instead. When no endpoint matches,
+	// Config.UnmatchedPathPolicy determines whether Path is "[redacted]".
 	Path string
 	// Zone is the request's zone, as ZoneOf returns it: "" without
 	// Config.Zone, or when its resolver failed.
@@ -92,8 +93,9 @@ type requestState struct {
 	id          string
 	clientIP    netip.Addr
 	zone        string // guarded by mu; set before the global stages run
+	routed      bool   // reached the mux, even if no endpoint matched
 	matched     string
-	path        string         // the escaped path to report, secrets masked
+	path        string         // received escaped path, masked on entry to a secret route
 	policy      ResponsePolicy // the entered endpoint's, or the registry default
 	deadline    time.Time      // the entered endpoint's; zero for none
 	rateLimited string
@@ -166,6 +168,7 @@ func SetLogPanic(ctx context.Context, value any, stack []byte) {
 // and reports the finished request.
 func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 	cfg := r.cfg
+	redactUnmatched := r.unmatchedPathPolicy() == UnmatchedPathRedact
 	timedOutResponse := cfg.TimedOut
 	if timedOutResponse == nil {
 		timedOutResponse = defaultTimedOut
@@ -256,6 +259,11 @@ func (r *Registry[M]) serveRequests(next http.Handler) http.Handler {
 				Stack:             stack,
 				Err:               st.err,
 				Attrs:             st.attrs,
+			}
+			// A resolver or global stage can refuse even a valid secret
+			// URL before the mux has a chance to identify its placeholders.
+			if rec.Route == "" && (redactUnmatched || !st.routed && r.hasSecretParams) {
+				rec.Path = "[redacted]"
 			}
 			if p == nil && st.panic != nil {
 				rec.Panic, rec.Stack = st.panic, st.panicStack

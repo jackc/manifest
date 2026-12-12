@@ -67,9 +67,44 @@ func TestRegistryPolicyAndRouting(t *testing.T) {
 	// Inventories cannot mutate library-owned registration state.
 	inv.Endpoints[0].When.Enabled = true
 	inv.Endpoints[1].Stages[0] = "other"
-	require.False(t, r.Inventory().Endpoints[0].Enabled)
+	require.False(t, r.Inventory().Endpoints[0].When.Enabled)
 	require.Equal(t, "test-auth", r.Inventory().Endpoints[1].Stages[0])
 }
+
+func TestCompilerCannotChangeCondition(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			want := httpregistry.Condition{Name: "feature", Enabled: enabled}
+			var retained *httpregistry.Condition
+			r := httpregistry.New(func(spec httpregistry.Spec[metadata]) ([]httpregistry.Stage, error) {
+				require.Equal(t, &want, spec.When)
+				retained = spec.When
+				retained.Enabled = !enabled
+				return nil, nil
+			}, httpregistry.Config{})
+			var built bool
+			when := want
+			r.Handle(httpregistry.Spec[metadata]{Method: "GET", Path: "/feature", When: &when}, httpregistry.CustomFactory(func() (http.Handler, error) {
+				built = true
+				return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }), nil
+			}))
+			h := r.Handler()
+			require.Equal(t, enabled, built)
+			require.Equal(t, want, when)
+			when.Enabled = !enabled
+			retained.Name = "changed after freeze"
+			entry := r.Inventory().Endpoints[0]
+			require.Equal(t, enabled, entry.Enabled)
+			require.Equal(t, &want, entry.When)
+			if enabled {
+				require.Equal(t, 204, request(h, "GET", "/feature", "").Code)
+			} else {
+				require.Equal(t, 404, request(h, "GET", "/feature", "").Code)
+			}
+		})
+	}
+}
+
 func TestServeMuxPathBehavior(t *testing.T) {
 	r := httpregistry.New(compiler, httpregistry.Config{})
 	echo := httpregistry.Custom(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -310,7 +345,7 @@ func TestUnmatchedDeclarations(t *testing.T) {
 	require.Equal(t, "GET, HEAD", w.Header().Get("Allow"))
 	data, err := json.Marshal(r.Inventory())
 	require.NoError(t, err)
-	require.NotContains(t, string(data), "unmatched")
+	require.NotContains(t, string(data), `"unmatched":`)
 }
 
 func TestTrailingPlaceholder(t *testing.T) {
@@ -437,7 +472,7 @@ func TestBodyLimits(t *testing.T) {
 	require.Equal(t, int64(mib), inv.DefaultRequest.MaxBodyBytes)
 	data, err := json.Marshal(inv)
 	require.NoError(t, err)
-	require.Contains(t, string(data), `"schema_version":12`)
+	require.Contains(t, string(data), `"schema_version":13`)
 	require.Contains(t, string(data), `"request":{"max_body_bytes":8,"cross_origin":"protect","rate_limits":["default"],"timeout":"30s"}`)
 	require.Contains(t, string(data), `"request":{"max_body_bytes":-1,"cross_origin":"protect","rate_limits":["default"],"timeout":"30s"}`)
 }

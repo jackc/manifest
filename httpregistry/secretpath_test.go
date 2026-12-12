@@ -3,6 +3,7 @@ package httpregistry_test
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -33,12 +34,143 @@ func TestSecretParamsAreMaskedInRecords(t *testing.T) {
 		{"GET", "/files/", "/files/{name...}"},
 		{"GET", "/reset/9/xyz/", "/reset/{id}/{token}/"},
 		{"GET", "/items/ab%2Fc", "/items/ab%2Fc"},
-		{"GET", "/missing/abc123", "/missing/abc123"},
+		{"GET", "/missing/abc123", "[redacted]"},
 	} {
 		paths = nil
 		serve(h, httptest.NewRequest(tc.method, tc.target, nil))
 		require.Equal(t, []string{tc.want}, paths, "%s %s", tc.method, tc.target)
 	}
+}
+
+func TestUnmatchedPathPolicy(t *testing.T) {
+	require.PanicsWithValue(t, `httpregistry: invalid unmatched path policy "unknown"`, func() {
+		httpregistry.New(compiler, httpregistry.Config{UnmatchedPathPolicy: "unknown"})
+	})
+	for _, tc := range []struct {
+		name     string
+		policy   httpregistry.UnmatchedPathPolicy
+		secret   bool
+		resolved httpregistry.UnmatchedPathPolicy
+	}{
+		{"auto", httpregistry.UnmatchedPathAuto, false, httpregistry.UnmatchedPathLog},
+		{"auto with secrets", httpregistry.UnmatchedPathAuto, true, httpregistry.UnmatchedPathRedact},
+		{"log", httpregistry.UnmatchedPathLog, false, httpregistry.UnmatchedPathLog},
+		{"log with secrets", httpregistry.UnmatchedPathLog, true, httpregistry.UnmatchedPathLog},
+		{"redact", httpregistry.UnmatchedPathRedact, false, httpregistry.UnmatchedPathRedact},
+		{"redact with secrets", httpregistry.UnmatchedPathRedact, true, httpregistry.UnmatchedPathRedact},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rec httpregistry.RequestRecord
+			r := httpregistry.New(compiler, httpregistry.Config{
+				UnmatchedPathPolicy: tc.policy,
+				Log:                 &httpregistry.RequestLog{Name: "capture", Write: func(_ context.Context, got httpregistry.RequestRecord) { rec = got }},
+				Stages: []httpregistry.Stage{{Name: "gate", Wrap: func(next http.Handler) http.Handler {
+					return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+						if req.Header.Get("Refuse") != "" {
+							w.WriteHeader(404)
+							return
+						}
+						next.ServeHTTP(w, req)
+					})
+				}}},
+			})
+			const route = "/feeds/{id}/{token}"
+			const received = "/feeds/7/ab%2Fcd"
+			spec := httpregistry.Spec[metadata]{Method: "GET", Path: route, Metadata: metadata{Public: true}}
+			matched := received
+			if tc.secret {
+				spec.SecretParams = []string{"token"}
+				matched = "/feeds/7/{token}"
+			}
+			r.Handle(spec, httpregistry.Custom(http.NotFoundHandler()))
+			require.Equal(t, tc.resolved, r.Inventory().UnmatchedPathPolicy)
+			h := r.Handler()
+			check := func(method, path string, refuse bool, status int, wantRoute, wantPath string) {
+				t.Helper()
+				req := httptest.NewRequest(method, path+"?x=1", nil)
+				if refuse {
+					req.Header.Set("Refuse", "yes")
+				}
+				require.Equal(t, status, serve(h, req).Code)
+				require.Same(t, req, rec.Request)
+				require.Equal(t, path, rec.Request.URL.EscapedPath())
+				require.Equal(t, wantRoute, rec.Route)
+				require.Equal(t, wantPath, rec.Path)
+			}
+			// An endpoint, the mux, and a global stage can all return 404.
+			check("GET", received, false, 404, route, matched)
+			for _, miss := range []struct {
+				method, path string
+				status       int
+			}{
+				{"GET", "/missing/ab%2Fcd", 404},
+				{"POST", received, 405},
+				{"GET", "/feeds//7/ab%2Fcd", 307},
+			} {
+				want := miss.path
+				if tc.resolved == httpregistry.UnmatchedPathRedact {
+					want = "[redacted]"
+				}
+				check(miss.method, miss.path, false, miss.status, "", want)
+			}
+			early := received
+			if tc.secret || tc.resolved == httpregistry.UnmatchedPathRedact {
+				early = "[redacted]"
+			}
+			check("GET", received, true, 404, "", early)
+		})
+	}
+}
+
+func TestDisabledSecretAffectsUnmatchedPathsAcrossZones(t *testing.T) {
+	cfg, out := slogConfig(slog.LevelInfo)
+	cfg.Zone = hostZones()
+	cfg.Unmatched = &httpregistry.Unmatched{Name: "custom", Handle: func(w http.ResponseWriter, _ *http.Request, _ []string) {
+		w.WriteHeader(418)
+	}}
+	r := httpregistry.New(compiler, cfg)
+	require.Equal(t, httpregistry.UnmatchedPathLog, r.Inventory().UnmatchedPathPolicy)
+	spec := zoned("GET", "/feeds/{token}", "staff")
+	spec.SecretParams = []string{"token"}
+	spec.When = &httpregistry.Condition{Name: "off"}
+	r.Handle(spec, httpregistry.Custom(http.NotFoundHandler()))
+	require.Equal(t, 418, hostRequest(r.Handler(), "GET", "a.shop.test", "/feeds/abc123").Code)
+	require.Equal(t, httpregistry.UnmatchedPathRedact, r.Inventory().UnmatchedPathPolicy)
+	rec := out.one(t)
+	require.Equal(t, "[redacted]", rec["url.path"])
+	require.Contains(t, rec["msg"], "GET [redacted] => HTTP 418")
+	require.NotContains(t, rec, "http.route")
+	require.NotContains(t, out.buf.String(), "abc123")
+}
+
+func TestSecretBeforeRoutingWithUnmatchedPathLog(t *testing.T) {
+	cfg, out := slogConfig(slog.LevelInfo)
+	cfg.UnmatchedPathPolicy = httpregistry.UnmatchedPathLog
+	cfg.Zone = hostZones()
+	cfg.Zone.Resolve = func(req *http.Request) (string, *http.Request, error) {
+		if req.Host == "panic.test" {
+			panic("boom")
+		}
+		return "", nil, errors.New("unavailable")
+	}
+	spec := zoned("GET", "/feeds/{token}", "staff")
+	spec.SecretParams = []string{"token"}
+	r := httpregistry.New(compiler, cfg)
+	r.Handle(spec, httpregistry.Custom(http.NotFoundHandler()))
+	require.Equal(t, 500, hostRequest(r.Handler(), "GET", "staff.test", "/feeds/abc123").Code)
+	require.Equal(t, "[redacted]", out.one(t)["url.path"])
+	require.NotContains(t, out.buf.String(), "abc123")
+
+	previous := slog.Default()
+	logger, fallback := newLogger(slog.LevelInfo)
+	slog.SetDefault(logger)
+	defer slog.SetDefault(previous)
+	cfg.Log = nil
+	r = httpregistry.New(compiler, cfg)
+	r.Handle(spec, httpregistry.Custom(http.NotFoundHandler()))
+	require.Equal(t, 500, hostRequest(r.Handler(), "GET", "panic.test", "/feeds/abc123").Code)
+	require.Equal(t, "httpregistry: panic serving GET [redacted]: boom", fallback.one(t)["msg"])
+	require.NotContains(t, fallback.buf.String(), "abc123")
 }
 
 func TestSecretParamsInSlogLogAndPanics(t *testing.T) {
