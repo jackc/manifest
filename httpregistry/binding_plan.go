@@ -99,8 +99,8 @@ func compileBinding(parameterType reflect.Type, spec Binding) *bindingPlan {
 	for _, name := range spec.Zero {
 		resolveField(name)
 	}
-	for _, field := range parameterFields(parameterType) {
-		if !assignedFields[field.Name] {
+	for _, field := range reflect.VisibleFields(parameterType) {
+		if !field.Anonymous && !assignedFields[field.Name] {
 			panic("httpregistry: unmapped parameter field " + field.Name)
 		}
 	}
@@ -134,7 +134,7 @@ func validateParameterType(parameterType reflect.Type) {
 	if customJSON(parameterType) {
 		panic("httpregistry: custom parameter unmarshalling is unsupported")
 	}
-	parameterFields(parameterType)
+	validateEmbeddings(parameterType)
 }
 
 func customJSON(t reflect.Type) bool {
@@ -143,24 +143,18 @@ func customJSON(t reflect.Type) bool {
 		pointer.Implements(reflect.TypeFor[json.UnmarshalerFrom]())
 }
 
-// parameterFields lists the fields a binding must account for: top-level
-// fields and those promoted from embedded structs, but not the embedded
-// structs themselves. Only struct values may be embedded: a pointer would
-// need allocating, and custom unmarshalling would bypass the mapping.
-// Fields Go cannot promote (ambiguous or shadowed) are not listed; JSON
-// ignores them too, so they stay at their zero values.
-func parameterFields(parameterType reflect.Type) []reflect.StructField {
-	var fields []reflect.StructField
-	for _, field := range reflect.VisibleFields(parameterType) {
+// A shadowed embedding can still promote fields through a nil pointer.
+// Validate the full embedding tree before using VisibleFields for mapping.
+func validateEmbeddings(t reflect.Type) {
+	for field := range t.Fields() {
 		if !field.Anonymous {
-			fields = append(fields, field)
 			continue
 		}
 		if field.Type.Kind() != reflect.Struct || customJSON(field.Type) {
 			panic("httpregistry: unsupported embedded field " + field.Name)
 		}
+		validateEmbeddings(field.Type)
 	}
-	return fields
 }
 
 var textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()

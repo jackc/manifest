@@ -40,7 +40,8 @@ type ErrorWriter struct {
 
 // Encoder serializes a successful result as JSON. The registry finishes
 // encoding before committing the status and headers, so a failure reaches
-// the error writer instead. Its name describes it in the inventory.
+// the error writer instead. It treats the returned bytes as read-only.
+// Its name describes it in the inventory.
 type Encoder struct {
 	Name   string
 	Encode func(any) ([]byte, error)
@@ -124,7 +125,10 @@ func operationHandler[D, P, R any](operation Operation[D, P, R], dependencies D,
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(plan.spec.Status)
-		_, _ = w.Write(append(data, '\n'))
+		// An encoder can return a slice of shared, immutable data.
+		if _, err := w.Write(data); err == nil {
+			_, _ = w.Write([]byte{'\n'})
+		}
 	})
 }
 

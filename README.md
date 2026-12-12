@@ -65,6 +65,11 @@ fields before the handler runs. For example, `func (p *Params) Validate() error`
 can trim `p.Name`. On success the handler receives the normalized value.
 A validation error skips the handler.
 
+Middleware can normalize fields in place through `inv.Params.(*Params)` before
+calling `next`. It must forward the same action and parameter pointer. If
+middleware replaces either, `next` returns an error before later middleware,
+validation, or the handler runs.
+
 `Call` validates a shallow copy of the caller's parameters. Assigning to
 `p.Name` leaves the caller's field unchanged, while edits to shared maps or
 slice elements can be visible to the caller. `InvokeJSON` validates the

@@ -598,6 +598,11 @@ adding a prefixed field cannot change the framing of an HTTP/1.1 response.
 Predeclare trailers on streams and on responses that might flush or exceed
 the buffer limit.
 
+When the whole response is buffered, the registry applies the same gzip
+and `If-None-Match` rules to ETags set by either trailer mechanism. If the
+handler sets both `ETag` and `http.TrailerPrefix+"ETag"`, the former wins.
+On HEAD and 304 responses the registry sends the ETag in the initial headers.
+
 ### Cache-Control
 
 `CacheControl.Mode` is applied when the response is sent, including a
@@ -795,11 +800,11 @@ Go's `strconv` functions. Path values come from the router and are not decoded a
 second time. Defaults and arbitrary field conversion functions are not supported
 yet.
 
-Parameter structs cannot have custom JSON unmarshalling. Struct values may be
-embedded; their promoted fields are mapped like top-level ones and must be
-accounted for. Embedded pointers, non-struct embeddings, and embedded types with
-custom JSON unmarshalling are rejected. Fields Go cannot promote (ambiguous or
-shadowed) are left at zero, as JSON ignores them too.
+Parameter structs cannot have custom JSON unmarshalling. Promoted fields of
+embedded structs are mapped like top-level fields and must be accounted for.
+Binding construction rejects embedded pointers, non-struct embeddings, and
+embedded types with custom JSON unmarshalling even when the embedding is
+shadowed or ambiguous. Fields Go cannot promote are left at zero.
 Body names use ASCII letters, digits, underscores, dots, and hyphens (except
 `-` alone). Body fields retain their own JSON types and codecs; arbitrary custom field
 codecs are not analyzed. Multiple assignments to one parameter field, duplicate
@@ -824,8 +829,9 @@ Successful results are encoded completely with `encoding/json/v2`, or the
 binding's named `Encoder` when one is set (for example, to keep an existing
 API's `encoding/json` response shapes), and the configured 2xx status;
 204/205 and projections are not supported. Encoding happens before committing
-headers. Login cookies, response filtering, OAuth forms, streams, and protocol
-errors belong in custom handlers.
+headers. The registry treats the encoder's bytes as read-only, so an encoder
+can return shared immutable data. Login cookies, response filtering, OAuth
+forms, streams, and protocol errors belong in custom handlers.
 
 ## Custom handler bodies
 

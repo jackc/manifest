@@ -197,6 +197,9 @@ func (w *responseWriter) send(final bool) error {
 		addVary(h, "Accept-Encoding")
 	}
 	if final {
+		// Handle both forms of trailer ETag like an ordinary header until
+		// the encoding and conditional response have been chosen.
+		prefixedETag := trailers && promoteTrailerETag(h)
 		// A handler may write nothing for HEAD, leaving the length and
 		// content of the GET response unknown.
 		headEmpty := w.req.Method == http.MethodHead && w.buf.Len() == 0
@@ -224,6 +227,10 @@ func (w *responseWriter) send(final bool) error {
 		}
 		if gzipped {
 			w.gzip(h, policy.Compress.Level)
+		}
+		if prefixedETag && bodyAllowed(w.status) && w.req.Method != http.MethodHead {
+			h.Set(http.TrailerPrefix+"ETag", h.Get("ETag"))
+			h.Del("ETag")
 		}
 		if !trailers && (gzipped || h.Get("Content-Length") == "") && bodyAllowed(w.status) && !headEmpty {
 			h.Set("Content-Length", strconv.Itoa(w.buf.Len()))

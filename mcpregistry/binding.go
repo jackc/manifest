@@ -38,10 +38,22 @@ type Binding struct {
 }
 
 // ResultPolicy formats a raw operation's result, optionally providing custom
-// text alongside structured data. Errors must be safe to expose to clients.
+// text alongside structured data. Return a non-nil result on success.
+// Formatting and structured encoding errors go through the binding's ErrorPolicy.
 type ResultPolicy struct {
 	Name   string
 	Format func(context.Context, any) (*mcp.CallToolResult, error)
+}
+
+func (p ResultPolicy) format(ctx context.Context, value any) (*mcp.CallToolResult, error) {
+	if p.Format == nil {
+		return jsonResult(value)
+	}
+	out, err := p.Format(ctx, value)
+	if err != nil {
+		return nil, err
+	}
+	return encodeRawResult(out)
 }
 
 type RawBinding struct {
@@ -50,6 +62,8 @@ type RawBinding struct {
 	Result            ResultPolicy // zero value returns structured JSON and the same JSON as text; null results have neither
 }
 
+// Bind exposes an operation through [Typed]. Use decimal strings for large
+// integer IDs or [BindRaw] to preserve numeric argument tokens.
 func Bind[D, P, R any](operation Operation[D, P, R], dependencies D, binding Binding) Endpoint {
 	if operation == nil || operation.Name() == "" {
 		panic("mcpregistry: operation is required")
@@ -82,12 +96,11 @@ func BindRaw[D any](operation RawOperation[D], dependencies D, binding RawBindin
 	}
 	result := binding.Result
 	if result.Name == "" && result.Format == nil {
-		result = ResultPolicy{Name: "json-text-and-structured", Format: func(_ context.Context, value any) (*mcp.CallToolResult, error) { return jsonResult(value) }}
-	}
-	if result.Name == "" || result.Format == nil {
+		result.Name = "json-text-and-structured"
+	} else if result.Name == "" || result.Format == nil {
 		panic("mcpregistry: result policy name and formatter are required")
 	}
-	ep := Custom(func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	ep := rawEndpoint(func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.Params.Arguments
 		if binding.MaxArgumentsBytes > 0 && len(args) > binding.MaxArgumentsBytes {
 			return toolError(fmt.Errorf("arguments exceed %d bytes", binding.MaxArgumentsBytes)), nil
@@ -96,7 +109,7 @@ func BindRaw[D any](operation RawOperation[D], dependencies D, binding RawBindin
 		if err != nil {
 			return toolError(mapError(ctx, binding.Errors, err)), nil
 		}
-		out, err := result.Format(ctx, value)
+		out, err := result.format(ctx, value)
 		if err != nil {
 			return toolError(mapError(ctx, binding.Errors, err)), nil
 		}
@@ -111,6 +124,8 @@ func BindRaw[D any](operation RawOperation[D], dependencies D, binding RawBindin
 
 // Typed retains the SDK's generic schema inference, argument validation, output
 // validation, and content handling. Handler internals are opaque to the registry.
+// The SDK can round large integers in arguments and results during schema
+// processing, even for json.Number fields.
 func Typed[In, Out any](handler mcp.ToolHandlerFor[In, Out]) Endpoint {
 	if handler == nil {
 		panic("mcpregistry: nil typed handler")
@@ -134,10 +149,26 @@ func Typed[In, Out any](handler mcp.ToolHandlerFor[In, Out]) Endpoint {
 // Custom retains a raw SDK handler, including custom content and protocol
 // errors. Explicit schemas are required as by Server.AddTool; schema validation,
 // decoding, error translation, and result construction belong to the handler.
+// A nil successful result or unencodable structured content is an internal
+// tool error.
 func Custom(handler mcp.ToolHandler) Endpoint {
 	if handler == nil {
 		panic("mcpregistry: nil custom handler")
 	}
+	return rawEndpoint(func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		out, err := handler(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		out, err = encodeRawResult(out)
+		if err != nil {
+			return toolError(errInternal), nil
+		}
+		return out, nil
+	})
+}
+
+func rawEndpoint(handler mcp.ToolHandler) Endpoint {
 	return Endpoint{
 		description: Description{Kind: "custom", Arguments: "raw-json; handler-owned decoding and validation", Gaps: []string{"handler internals, schema enforcement, and transitive action calls are not inspected"}},
 		install: func(server *mcp.Server, tool *mcp.Tool, stages []Stage) {

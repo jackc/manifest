@@ -63,11 +63,32 @@ The operation must perform its own decoding and validation. A schema in the tool
 catalog is not evidence that raw calls enforce it. The byte cap measures the
 argument document, not the whole MCP/HTTP request; HTTP limits remain separate.
 
-`BindRaw` defaults to JSON structured content and the same JSON as text. A null
-result returns neither, as the SDK does for nil typed output. An application can install a named formatter to produce conversational text beside
-structured results. It owns output schema validation. For more complex behavior,
-use a custom handler; for example, replaying a prior write before fetching files
-must keep that ordering in application code.
+`BindRaw` defaults to JSON structured content and the same JSON as text. If
+the operation returns JSON null, the default formatter returns an empty tool
+result. An application can install a named formatter to produce conversational
+text beside structured results. It owns output schema validation. Use a custom
+handler when the application needs to control the order of work, such as
+replaying a prior write before fetching files.
+
+### Exact integers
+
+For IDs that may exceed the safe integer range of a `float64`
+(±9,007,199,254,740,991), use decimal strings in both arguments and results.
+With `Bind` or `Typed`, a Go `string` field works with inferred schemas.
+To keep an `int64` field in Go, use the tag `json:"id,string"` and supply
+explicit input and output schemas declaring `id` as a string. The inferred
+schema treats that field as an integer.
+
+When applying schema defaults to JSON objects, the Go MCP SDK v1.8.0 decodes
+numbers as `float64`. It can round `9007199254740993` to `9007199254740992`
+before the typed handler sees it or when encoding a result. An
+`encoding/json.Number` field cannot recover digits lost in that step.
+
+If the protocol requires JSON numbers, use `BindRaw` and decode the original
+bytes into an integer field or use `json.Decoder.UseNumber` for dynamic data.
+Clients also need a decoder that preserves integers. The Go SDK client can
+round numbers in `StructuredContent` even when the default raw formatter's
+JSON text is exact.
 
 ## Policies and trust boundaries
 
@@ -87,14 +108,22 @@ errors and stage errors do not. Custom handlers own their own error handling,
 including intentionally returning protocol errors. Normal typed handler errors
 use the SDK's tool-error handling; raw binding errors produce `IsError` results.
 
-Wiring bugs detected during a call, such as an error policy returning nil or a
-stage returning a nil context, produce an `internal error` tool result.
+Raw formatters and custom handlers must return a non-nil `*mcp.CallToolResult`
+on success. The registry encodes their `StructuredContent` before returning to
+the SDK. Encoding errors go through the binding's `ErrorPolicy` for `BindRaw`
+and produce an `internal error` tool result for `Custom`. Applications must
+supply JSON-encodable content blocks and metadata.
+
+Wiring bugs detected during a call, such as a nil successful tool result, an
+error policy returning nil, or a stage returning a nil context, produce an
+`internal error` tool result.
 
 The registry installs receiving middleware to recover panics during
 `tools/call` for registered tools. This covers stages, operations, handlers,
-error policies, result formatters, and the SDK's decoding of typed arguments
-and encoding of typed results. The client receives an `internal error` tool
-result without the panic value and can keep using the same session.
+error policies, result formatters, encoding raw structured content, and the
+SDK's decoding of typed arguments and encoding of typed results. The client
+receives an `internal error` tool result without the panic value and can keep
+using the same session.
 
 Set `OnPanic(func(ctx, Panic))` before `Server` to receive one report on the
 goroutine that panicked, including the tool name, panic value, and stack.

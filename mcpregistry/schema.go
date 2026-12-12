@@ -54,6 +54,25 @@ func inferSchema[T any]() *jsonschema.Schema {
 	return schema
 }
 
+// The SDK annotates raw results and marshals them after receiving middleware
+// returns. Reject a nil result here and run application codecs once, while
+// panic recovery and the binding's error policy can still handle failures.
+func encodeRawResult(result *mcp.CallToolResult) (*mcp.CallToolResult, error) {
+	if result == nil {
+		return toolError(errInternal), nil
+	}
+	if result.StructuredContent == nil {
+		return result, nil
+	}
+	data, err := json.Marshal(result.StructuredContent)
+	if err != nil {
+		return nil, err
+	}
+	out := *result
+	out.StructuredContent = json.RawMessage(data)
+	return &out, nil
+}
+
 func jsonResult(value any) (*mcp.CallToolResult, error) {
 	data, err := json.Marshal(value)
 	if err != nil {

@@ -242,6 +242,65 @@ func TestHandlerReceivesNormalizedParams(t *testing.T) {
 	if got, err := echo.Invoke(ctx, d, dependencies{}, &p); err != nil || got != "typed" || p.Value != "typed" {
 		t.Errorf("Invoke = %v, %v, caller's value = %q", got, err, p.Value)
 	}
+
+	// Middleware and validation both normalize the supplied pointer.
+	d = action.NewDispatcher(&registry, func(next action.Handler[metadata]) action.Handler[metadata] {
+		return func(ctx context.Context, inv action.Invocation[metadata]) (any, error) {
+			inv.Params.(*normalizingParams).Value = "  updated  "
+			return next(ctx, inv)
+		}
+	})
+	if got, err := echo.Invoke(ctx, d, dependencies{}, &p); err != nil || got != "updated" || p.Value != "updated" {
+		t.Errorf("Invoke with middleware = %v, %v, caller's value = %q", got, err, p.Value)
+	}
+}
+
+func TestMiddlewareCannotReplaceInvocationFields(t *testing.T) {
+	var registry action.Registry[dependencies, metadata]
+	def := action.Definition[dependencies, metadata, normalizingParams, string]{
+		Name: "echo",
+		Handler: func(_ context.Context, _ dependencies, p normalizingParams) (string, error) {
+			return p.Value, nil
+		},
+	}
+	echo := registry.Define(def)
+	def.Name = "other"
+	other := registry.Define(def)
+	for name, replace := range map[string]func(*action.Invocation[metadata]){
+		"action":     func(inv *action.Invocation[metadata]) { inv.Action = other },
+		"parameters": func(inv *action.Invocation[metadata]) { inv.Params = &normalizingParams{Value: "new"} },
+		"nil":        func(inv *action.Invocation[metadata]) { inv.Params = nil },
+		"wrong type": func(inv *action.Invocation[metadata]) { inv.Params = []string{"new"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			change := func(next action.Handler[metadata]) action.Handler[metadata] {
+				return func(ctx context.Context, inv action.Invocation[metadata]) (any, error) {
+					replace(&inv)
+					return next(ctx, inv)
+				}
+			}
+			observe := func(action.Handler[metadata]) action.Handler[metadata] {
+				return func(context.Context, action.Invocation[metadata]) (any, error) {
+					t.Fatal("replaced invocation reached later middleware")
+					return nil, nil
+				}
+			}
+			for _, d := range []*action.Dispatcher[dependencies, metadata]{
+				action.NewDispatcher(&registry, change, observe),
+				action.NewDispatcher(&registry, change),
+			} {
+				p := normalizingParams{Value: "  original  "}
+				got, err := echo.Invoke(t.Context(), d, dependencies{}, &p)
+				var validation *action.ValidationError
+				if got != nil || err == nil || errors.As(err, &validation) || !strings.Contains(err.Error(), echo.Name()) {
+					t.Errorf("Invoke = %v, %v, want nil and a middleware error naming the action", got, err)
+				}
+				if p.Value != "  original  " {
+					t.Errorf("validation ran on original parameters, got %q", p.Value)
+				}
+			}
+		})
+	}
 }
 
 func TestDuplicateNamesAreRejectedWithinARegistry(t *testing.T) {

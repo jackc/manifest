@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jackc/manifest/httpregistry"
@@ -326,6 +327,39 @@ func TestBindingPromotesEmbeddedFields(t *testing.T) {
 	require.PanicsWithValue(t, "httpregistry: unsupported embedded field customJSONParams", func() {
 		httpregistry.Bind(operation[ambiguousCustomEmbedded, bool]{}, "", spec)
 	})
+}
+
+func TestBindingRejectsShadowedEmbeddedPointer(t *testing.T) {
+	type Inner struct{ Note string }
+	type Wrapper struct{ *Inner }
+	type params struct {
+		Wrapper
+		Inner string // Shadows the pointer, but Note is still promoted through it.
+	}
+	inputs, zero := httpregistry.FieldInputs[params]("body")
+	require.PanicsWithValue(t, "httpregistry: unsupported embedded field Inner", func() {
+		httpregistry.Bind(operation[params, bool]{}, "", httpregistry.Binding{
+			JSON: httpregistry.StrictJSON, Status: 200, Errors: errorWriter(), Inputs: inputs, Zero: zero,
+		})
+	})
+}
+
+func TestBindingEncoderCanShareBytes(t *testing.T) {
+	cached := []byte("true ")
+	encoder := httpregistry.Encoder{Name: "cached", Encode: func(any) ([]byte, error) {
+		return cached[:4], nil // The spare byte still belongs to the encoder.
+	}}
+	op := operation[struct{}, bool]{call: func(context.Context, string, struct{}) (bool, error) { return true, nil }}
+	ep := httpregistry.Bind(op, "", httpregistry.Binding{JSON: httpregistry.NoJSON, Status: 200, Errors: errorWriter(), Encoder: encoder})
+	h := registryFor(ep, "/").Handler()
+	var wg sync.WaitGroup
+	var bodies [2]string
+	for i := range bodies {
+		wg.Go(func() { bodies[i] = request(h, "POST", "/", "").Body.String() })
+	}
+	wg.Wait()
+	require.Equal(t, [2]string{"true\n", "true\n"}, bodies)
+	require.Equal(t, "true ", string(cached))
 }
 
 func TestBindingEncoder(t *testing.T) {

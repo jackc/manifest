@@ -874,6 +874,7 @@ func TestTrailers(t *testing.T) {
 		{name: "gzip", gzip: true},
 		{name: "declared with length", length: true},
 		{name: "prefix with length", prefix: true, length: true},
+		{name: "gzip with prefix", prefix: true, gzip: true},
 		{name: "gzip with length", gzip: true, length: true},
 		{name: "flushed with length", flush: true, length: true},
 		{name: "streaming with length", mode: httpregistry.Streaming, length: true},
@@ -893,6 +894,7 @@ func TestTrailers(t *testing.T) {
 				}
 				if tc.prefix {
 					rw.Header().Set(http.TrailerPrefix+"X-Checksum", "abc")
+					rw.Header().Set(http.TrailerPrefix+"etag", `"v1"`)
 				} else {
 					rw.Header().Set("X-Checksum", "abc")
 				}
@@ -913,6 +915,14 @@ func TestTrailers(t *testing.T) {
 			require.Equal(t, []string{"chunked"}, resp.TransferEncoding)
 			require.Empty(t, resp.Header.Values("X-Checksum"))
 			require.Equal(t, []string{"abc"}, resp.Trailer.Values("X-Checksum"))
+			if tc.prefix {
+				tag := `"v1"`
+				if tc.gzip {
+					tag = `W/"v1-gzip"`
+				}
+				require.Empty(t, resp.Header.Values("ETag"))
+				require.Equal(t, []string{tag}, resp.Trailer.Values("ETag"))
+			}
 			if tc.gzip {
 				require.Equal(t, "gzip", resp.Header.Get("Content-Encoding"))
 				require.Equal(t, jsonBody, gunzip(t, body))
@@ -941,6 +951,58 @@ func TestBufferedTrailerFields(t *testing.T) {
 	require.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
 	require.Equal(t, "private, no-cache", resp.Header.Get("Cache-Control"))
 	require.Equal(t, "gzip", resp.Header.Get("Content-Encoding"))
+}
+
+func TestPrefixedTrailerETag(t *testing.T) {
+	t.Run("header takes precedence", func(t *testing.T) {
+		h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("ETag", `"header"`)
+			jsonHandler(w, r)
+			w.Header().Set(http.TrailerPrefix+"ETag", `"trailer"`)
+		})
+		resp := serve(h, gzipRequest("GET")).Result()
+		require.Equal(t, []string{`W/"header-gzip"`}, resp.Header.Values("ETag"))
+		require.Empty(t, resp.Trailer.Values("ETag"))
+	})
+
+	for _, mode := range []httpregistry.ETagMode{httpregistry.ETagContent, httpregistry.ETagHandler} {
+		t.Run(string(mode), func(t *testing.T) {
+			h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{ETag: mode}, func(w http.ResponseWriter, r *http.Request) {
+				jsonHandler(w, r)
+				w.Header().Set(http.TrailerPrefix+"ETag", `"v1"`)
+			})
+			const plain, compressed = `"v1"`, `W/"v1-gzip"`
+			for _, tc := range []struct {
+				encoding, tag, other string
+			}{
+				{"identity", plain, compressed},
+				{"gzip", compressed, plain},
+			} {
+				get := func(method, inm string) *http.Response {
+					req := httptest.NewRequest(method, "/", nil)
+					req.Header.Set("Accept-Encoding", tc.encoding)
+					req.Header.Set("If-None-Match", inm)
+					return serve(h, req).Result()
+				}
+				resp := get("GET", tc.other)
+				require.Equal(t, 200, resp.StatusCode)
+				require.Empty(t, resp.Header.Get("ETag"))
+				require.Equal(t, []string{tc.tag}, resp.Trailer.Values("ETag"))
+				require.Empty(t, resp.Header.Get("Content-Length"))
+
+				// HEAD and 304 have no body to carry trailers.
+				for _, method := range []string{"GET", "HEAD"} {
+					resp = get(method, tc.tag)
+					require.Equal(t, 304, resp.StatusCode)
+					require.Equal(t, tc.tag, resp.Header.Get("ETag"))
+					require.Empty(t, resp.Trailer.Get("ETag"))
+				}
+				head := get("HEAD", tc.other)
+				require.Equal(t, 200, head.StatusCode)
+				require.Equal(t, tc.tag, head.Header.Get("ETag"))
+			}
+		})
+	}
 }
 
 func TestHEADSendsNoBodyBytes(t *testing.T) {

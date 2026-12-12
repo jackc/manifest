@@ -13,6 +13,23 @@ func contentETag(body []byte) string {
 	return `"` + base64.RawURLEncoding.EncodeToString(sum[:]) + `"`
 }
 
+// promoteTrailerETag moves a prefixed trailer into the ETag header. An
+// explicit header (also used for predeclared trailers) takes precedence.
+// net/http leaves the spelling after TrailerPrefix untouched.
+func promoteTrailerETag(h http.Header) bool {
+	promoted := false
+	for k := range h {
+		if name, ok := strings.CutPrefix(k, http.TrailerPrefix); ok && strings.EqualFold(name, "ETag") {
+			if tag := h.Get(k); tag != "" && h.Get("ETag") == "" {
+				h.Set("ETag", tag)
+				promoted = true
+			}
+			delete(h, k)
+		}
+	}
+	return promoted
+}
+
 // gzipETag is the ETag of etag's representation gzipped. A strong ETag
 // becomes weak with a -gzip suffix: the suffix keeps the two encodings
 // apart, and weak because the compressed bytes depend on the gzip level and

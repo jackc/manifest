@@ -173,6 +173,32 @@ func TestTypedSchemasMatchSDKAndPointerOutputBehavior(t *testing.T) {
 	require.Equal(t, []any{"ok"}, result.StructuredContent)
 }
 
+func TestTypedLargeIntegerIDsAsStrings(t *testing.T) {
+	type textID struct {
+		ID string `json:"id"`
+	}
+	type quotedID struct {
+		ID int64 `json:"id,string"`
+	}
+	r := registry()
+	r.Register(mcpregistry.Spec[metadata]{Tool: mcp.Tool{Name: "text"}}, mcpregistry.Typed(func(_ context.Context, _ *mcp.CallToolRequest, p textID) (*mcp.CallToolResult, textID, error) {
+		return nil, p, nil
+	}))
+	schema := map[string]any{"type": "object", "properties": map[string]any{"id": map[string]any{"type": "string"}}}
+	tool := mcp.Tool{Name: "quoted", InputSchema: schema, OutputSchema: schema}
+	r.Register(mcpregistry.Spec[metadata]{Tool: tool}, mcpregistry.Typed(func(_ context.Context, _ *mcp.CallToolRequest, p quotedID) (*mcp.CallToolResult, quotedID, error) {
+		return nil, p, nil
+	}))
+	cs := connect(t, r.Server())
+	for _, name := range []string{"text", "quoted"} {
+		const id = "9007199254740993"
+		result := call(t, cs, name, textID{ID: id}, nil)
+		require.False(t, result.IsError)
+		require.Equal(t, map[string]any{"id": id}, result.StructuredContent)
+		require.JSONEq(t, `{"id":"9007199254740993"}`, textOf(t, result))
+	}
+}
+
 type rawHost struct {
 	received []byte
 	calls    int

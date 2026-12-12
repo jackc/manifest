@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/manifest/mcpregistry"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -90,6 +91,69 @@ func TestTypedCodecPanicsAreRecovered(t *testing.T) {
 		ok := call(t, cs, "echo", params{Value: "still serving"}, nil)
 		require.False(t, ok.IsError)
 		require.Equal(t, "still serving", ok.StructuredContent.(map[string]any)["value"])
+	}
+}
+
+func TestRawResultFailures(t *testing.T) {
+	r := registry(mcpregistry.Stage{Name: "caller", Prepare: func(ctx context.Context, _ *mcp.CallToolRequest) (context.Context, error) {
+		return context.WithValue(ctx, callerKey{}, "prepared"), nil
+	}})
+	type report struct {
+		mcpregistry.Panic
+		caller any
+	}
+	reports := make(chan report, 2)
+	r.OnPanic(func(ctx context.Context, p mcpregistry.Panic) {
+		reports <- report{p, ctx.Value(callerKey{})}
+	})
+	for _, name := range []string{"nil", "error", "panic"} {
+		makeResult := func() *mcp.CallToolResult {
+			switch name {
+			case "nil":
+				return nil
+			case "error":
+				return &mcp.CallToolResult{StructuredContent: json.RawMessage("invalid")}
+			default:
+				return &mcp.CallToolResult{StructuredContent: panicOutput{}}
+			}
+		}
+		spec := mcpregistry.Spec[metadata]{Tool: mcp.Tool{Name: "custom-" + name, InputSchema: map[string]any{"type": "object"}}}
+		r.Register(spec, mcpregistry.Custom(func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return makeResult(), nil
+		}))
+		spec.Tool.Name = "raw-" + name
+		r.Register(spec, mcpregistry.BindRaw(rawOperation{}, &rawHost{}, mcpregistry.RawBinding{
+			Binding: binding(),
+			Result: mcpregistry.ResultPolicy{Name: "format", Format: func(context.Context, any) (*mcp.CallToolResult, error) {
+				return makeResult(), nil
+			}},
+		}))
+	}
+	r.Register(mcpregistry.Spec[metadata]{Tool: mcp.Tool{Name: "echo"}}, mcpregistry.Bind(operation{}, &host{}, binding()))
+	cs := connect(t, r.Server())
+	for _, name := range []string{"custom-nil", "raw-nil", "custom-error", "raw-error", "custom-panic", "raw-panic"} {
+		t.Run(name, func(t *testing.T) {
+			// An encoding error after the SDK handler returns can leave the client waiting.
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			result, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: name})
+			require.NoError(t, err)
+			require.True(t, result.IsError)
+			want := "internal error"
+			if name == "raw-error" {
+				want = "safe failure" // The binding's error policy maps encoding errors.
+			}
+			require.Equal(t, want, textOf(t, result))
+			if name == "custom-panic" || name == "raw-panic" {
+				require.Len(t, reports, 1)
+				got := <-reports
+				require.Equal(t, name, got.Tool)
+				require.Equal(t, "output codec boom", got.Value)
+				require.Equal(t, "prepared", got.caller)
+			}
+			require.Empty(t, reports)
+			require.False(t, call(t, cs, "echo", params{Value: "ok"}, nil).IsError)
+		})
 	}
 }
 

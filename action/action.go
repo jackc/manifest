@@ -37,6 +37,9 @@ type Info[M any] interface {
 	Metadata() M
 }
 
+// Invocation describes the current call. Middleware can normalize fields
+// through Params, a non-nil *P. Passing a different Action or Params pointer
+// to the next handler returns an error before that handler runs.
 type Invocation[M any] struct {
 	Action Info[M]
 	Params any
@@ -188,7 +191,7 @@ func (a *Action[D, M, P, R]) Invoke(ctx context.Context, d *Dispatcher[D, M], de
 	if p == nil {
 		return nil, fmt.Errorf("action: action %q parameters are a nil %T", a.Name(), p)
 	}
-	inner := func(ctx context.Context, inv Invocation[M]) (any, error) {
+	inner := func(ctx context.Context, _ Invocation[M]) (any, error) {
 		if v, ok := any(p).(interface{ Validate() error }); ok {
 			if err := v.Validate(); err != nil {
 				return nil, &ValidationError{Action: a.Name(), Err: err}
@@ -216,7 +219,18 @@ func (d *Dispatcher[D, M]) run(ctx context.Context, inv Invocation[M], h Handler
 	// The terminal handler captures this invocation's dependencies and parameters.
 	// Reusing a composed chain would require a different call-state contract.
 	for i := len(d.middleware) - 1; i >= 0; i-- {
-		h = d.middleware[i](h)
+		next := h
+		h = d.middleware[i](func(ctx context.Context, forwarded Invocation[M]) (any, error) {
+			// Check each handoff so later middleware sees the same action
+			// and parameter pointer as validation and the terminal handler.
+			if forwarded.Action != inv.Action {
+				return nil, fmt.Errorf("action: middleware replaced action %q", inv.Action.Name())
+			}
+			if forwarded.Params != inv.Params {
+				return nil, fmt.Errorf("action: middleware replaced parameters for %q", inv.Action.Name())
+			}
+			return next(ctx, forwarded)
+		})
 	}
 	return h(ctx, inv)
 }
