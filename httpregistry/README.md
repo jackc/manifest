@@ -532,12 +532,12 @@ error.
 
 ### Buffering
 
-A `Buffered` response is held until the handler returns, then sent whole with
-a `Content-Length`, unless the handler set one, the status has no body, or
-the handler declared trailers (HTTP/1.1 carries those only in a chunked
-response). A handler that fails part-way through can therefore still be
-answered with a complete error response, and headers set after writing still
-apply. The response is sent early, and the rest streamed, when the handler
+A `Buffered` response is held until the handler returns, then sent whole.
+The registry sets `Content-Length` unless the handler set one, the status
+has no body, or the response has trailers. Until the buffer is sent,
+headers set after writing still apply and the registry can replace a partial
+body with a complete error response if the handler panics.
+The response is sent early, and the rest streamed, when the handler
 flushes, when a write would take the buffer past
 `Config.ResponseBufferBytes` (the buffered part is sent and that write goes
 straight through, never copied), or on a 101. A hijack is refused once
@@ -556,6 +556,20 @@ In either mode, `ReadFrom` waits for the first byte before choosing an
 implicit 200. If `io.Copy` reaches EOF or a read error before writing anything,
 the handler can still set headers and choose a status, such as 204 for an
 empty result or 503 for a failed read.
+
+### Trailers
+
+Declare trailer names in the `Trailer` header before writing the status or
+body. Set their values after writing the body. The registry keeps those
+values out of the initial headers and drops any `Content-Length` the handler
+supplied, so HTTP/1.1 can carry the trailers in a chunked response. This
+applies with or without gzip and when the response is sent early.
+
+For a buffered response sent whole, `http.TrailerPrefix` also works for
+names discovered while writing the body. Once headers have been sent,
+adding a prefixed field cannot change the framing of an HTTP/1.1 response.
+Predeclare trailers on streams and on responses that might flush or exceed
+the buffer limit.
 
 ### Cache-Control
 
@@ -620,8 +634,8 @@ ETag stays unchanged.
 
 For a 200 response to `GET` or `HEAD`, the registry checks `If-None-Match`
 against the selected representation's ETag before compressing. A match
-returns 304 and skips compression. A response that declares trailers gets
-no `Content-Length`, compressed or not.
+returns 304 and skips compression. For responses with [trailers](#trailers),
+the registry omits `Content-Length` even when it knows the compressed size.
 
 If a write returns a strong ETag for a created or updated resource and the
 body is a separate receipt, set `Compress.Mode` to `CompressOff` on that

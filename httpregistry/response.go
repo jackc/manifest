@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"strconv"
@@ -185,6 +186,7 @@ func (w *responseWriter) send(final bool) error {
 		w.status = http.StatusOK
 	}
 	h := w.Header()
+	trailers := hasTrailers(h)
 	policy := w.policy()
 	policy.applyCacheControl(h)
 	policy.SecurityHeaders.apply(h)
@@ -220,19 +222,27 @@ func (w *responseWriter) send(final bool) error {
 				gzipped = false
 			}
 		}
-		// HTTP/1.1 carries trailers only in a chunked response, so a
-		// response that declares them gets no Content-Length.
-		trailers := hasTrailers(h)
 		if gzipped {
-			w.gzip(h, policy.Compress.Level, trailers)
-		} else if h.Get("Content-Length") == "" && bodyAllowed(w.status) && !headEmpty && !trailers {
+			w.gzip(h, policy.Compress.Level)
+		}
+		if !trailers && (gzipped || h.Get("Content-Length") == "") && bodyAllowed(w.status) && !headEmpty {
 			h.Set("Content-Length", strconv.Itoa(w.buf.Len()))
 		}
 	} else {
 		w.streamed = true
 	}
+	var trailerValues http.Header
+	if trailers {
+		// HTTP/1.1 needs chunked framing to carry trailers, even when
+		// the handler supplied a length or sent the response early.
+		h.Del("Content-Length")
+		if bodyAllowed(w.status) && w.req.Method != http.MethodHead {
+			trailerValues = takeDeclaredTrailers(h)
+		}
+	}
 	w.sent = true
 	w.ResponseWriter.WriteHeader(w.status)
+	maps.Copy(h, trailerValues)
 	if w.buf.Len() == 0 {
 		return nil
 	}
@@ -240,6 +250,32 @@ func (w *responseWriter) send(final bool) error {
 	w.count(int64(n))
 	w.buf = bytes.Buffer{}
 	return err
+}
+
+// takeDeclaredTrailers holds back values a buffered handler has already
+// set. net/http snapshots the initial headers at WriteHeader and reads
+// trailer values from the same map after the handler returns.
+func takeDeclaredTrailers(h http.Header) http.Header {
+	var values http.Header
+	for _, line := range h["Trailer"] {
+		for name := range strings.SplitSeq(line, ",") {
+			key := http.CanonicalHeaderKey(strings.TrimSpace(name))
+			// A trailer declaration must not strip the registry's response
+			// policies or the headers needed to decode the body.
+			switch key {
+			case RequestIDHeader, "Trailer", "Cache-Control", "Vary", "Content-Type", "Content-Encoding", "Content-Range":
+				continue
+			}
+			if v, ok := h[key]; ok && !isSecurityHeader(key) {
+				if values == nil {
+					values = make(http.Header)
+				}
+				values[key] = v
+				delete(h, key)
+			}
+		}
+	}
+	return values
 }
 
 // hasTrailers reports whether the handler declared trailers, in the Trailer

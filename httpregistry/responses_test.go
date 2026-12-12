@@ -862,43 +862,85 @@ func TestWriteErrorsMatchNetHTTP(t *testing.T) {
 
 func TestTrailers(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		body string
-		gzip bool
-		set  func(http.Header)
+		name   string
+		prefix bool
+		length bool
+		gzip   bool
+		flush  bool
+		mode   httpregistry.BufferMode
 	}{
-		{"declared", "hello", false, func(h http.Header) { h.Set("X-Checksum", "abc") }},
-		{"prefix", "hello", false, func(h http.Header) { h.Set(http.TrailerPrefix+"X-Checksum", "abc") }},
-		{"gzip", jsonBody, true, func(h http.Header) { h.Set("X-Checksum", "abc") }},
+		{name: "declared"},
+		{name: "prefix", prefix: true},
+		{name: "gzip", gzip: true},
+		{name: "declared with length", length: true},
+		{name: "prefix with length", prefix: true, length: true},
+		{name: "gzip with length", gzip: true, length: true},
+		{name: "flushed with length", flush: true, length: true},
+		{name: "streaming with length", mode: httpregistry.Streaming, length: true},
 	} {
-		srv := httptest.NewServer(registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {
-			if tc.name != "prefix" {
-				rw.Header().Set("Trailer", "X-Checksum")
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{Buffer: tc.mode}, func(rw http.ResponseWriter, r *http.Request) {
+				if !tc.prefix {
+					rw.Header().Set("Trailer", "X-Checksum")
+				}
+				if tc.length {
+					rw.Header().Set("Content-Length", strconv.Itoa(len(jsonBody)))
+				}
+				rw.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(rw, jsonBody)
+				if tc.flush {
+					rw.(http.Flusher).Flush()
+				}
+				if tc.prefix {
+					rw.Header().Set(http.TrailerPrefix+"X-Checksum", "abc")
+				} else {
+					rw.Header().Set("X-Checksum", "abc")
+				}
+			}))
+			defer srv.Close()
+			req, err := http.NewRequest("GET", srv.URL, nil)
+			require.NoError(t, err)
+			req.Header.Set("Accept-Encoding", "identity")
+			if tc.gzip {
+				req.Header.Set("Accept-Encoding", "gzip")
 			}
-			rw.Header().Set("Content-Type", "application/json")
-			_, _ = io.WriteString(rw, tc.body)
-			tc.set(rw.Header())
-		}))
-		req, err := http.NewRequest("GET", srv.URL, nil)
-		require.NoError(t, err)
-		if tc.gzip {
-			req.Header.Set("Accept-Encoding", "gzip")
-		}
-		resp, err := http.DefaultClient.Do(req)
-		require.NoError(t, err)
-		body, err := io.ReadAll(resp.Body)
-		require.NoError(t, err)
-		_ = resp.Body.Close()
-		srv.Close()
-		require.EqualValues(t, -1, resp.ContentLength, tc.name)
-		require.Equal(t, "abc", resp.Trailer.Get("X-Checksum"), tc.name)
-		if tc.gzip {
-			require.Equal(t, "gzip", resp.Header.Get("Content-Encoding"), tc.name)
-			require.Equal(t, tc.body, gunzip(t, body), tc.name)
-		} else {
-			require.Equal(t, tc.body, string(body), tc.name)
-		}
+			resp, err := srv.Client().Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.EqualValues(t, -1, resp.ContentLength)
+			require.Equal(t, []string{"chunked"}, resp.TransferEncoding)
+			require.Empty(t, resp.Header.Values("X-Checksum"))
+			require.Equal(t, []string{"abc"}, resp.Trailer.Values("X-Checksum"))
+			if tc.gzip {
+				require.Equal(t, "gzip", resp.Header.Get("Content-Encoding"))
+				require.Equal(t, jsonBody, gunzip(t, body))
+			} else {
+				require.Equal(t, jsonBody, string(body))
+			}
+		})
 	}
+}
+
+func TestBufferedTrailerFields(t *testing.T) {
+	h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Add("Trailer", "x-checksum, ETag")
+		// A mistaken declaration must not strip the response policy.
+		rw.Header().Add("Trailer", "X-Content-Type-Options, Cache-Control, Content-Encoding")
+		jsonHandler(rw, r)
+		rw.Header().Add("X-Checksum", "one")
+		rw.Header().Add("X-Checksum", "two")
+		rw.Header().Set("ETag", `"v1"`)
+	})
+	resp := serve(h, gzipRequest("GET")).Result()
+	require.Empty(t, resp.Header.Values("X-Checksum"))
+	require.Equal(t, []string{"one", "two"}, resp.Trailer.Values("X-Checksum"))
+	require.Empty(t, resp.Header.Get("ETag"))
+	require.Equal(t, `W/"v1-gzip"`, resp.Trailer.Get("ETag"))
+	require.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
+	require.Equal(t, "private, no-cache", resp.Header.Get("Cache-Control"))
+	require.Equal(t, "gzip", resp.Header.Get("Content-Encoding"))
 }
 
 func TestHEADSendsNoBodyBytes(t *testing.T) {
