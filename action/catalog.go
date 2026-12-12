@@ -23,6 +23,8 @@ type Catalog[D, M any] struct {
 type CatalogOptions[D, M any] struct {
 	// Dispatcher returns the dispatcher for a call's dependencies, which must
 	// be built from this catalog with NewDispatcher. It is required.
+	// Calls reject a dispatcher from another registry with ErrWrongRegistry
+	// before looking up an action or decoding parameters.
 	Dispatcher func(D) *Dispatcher[D, M]
 	// Validate, when set, checks each definition's name, description, and
 	// metadata before Define registers it; Define panics with its error.
@@ -75,6 +77,9 @@ func (c *Catalog[D, M]) dispatch(dependencies D) (*Dispatcher[D, M], error) {
 	d := c.dispatcher(dependencies)
 	if d == nil {
 		return nil, errNoDispatcher
+	}
+	if d.registry != &c.registry {
+		return nil, ErrWrongRegistry
 	}
 	return d, nil
 }

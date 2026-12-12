@@ -105,6 +105,45 @@ func TestCatalogCallsUseTheDependenciesDispatcher(t *testing.T) {
 	}
 }
 
+func TestCatalogRejectsWrongDispatcher(t *testing.T) {
+	ctx := t.Context()
+	catalog, other := newCatalog(), newCatalog()
+	var calls, middlewareCalls int
+	echo := defineEcho(catalog, &calls)
+	defineEcho(other, &calls)
+	deps := &app{actions: other.NewDispatcher(func(next action.Handler[metadata]) action.Handler[metadata] {
+		return func(ctx context.Context, inv action.Invocation[metadata]) (any, error) {
+			middlewareCalls++
+			return next(ctx, inv)
+		}
+	})}
+
+	// Reject the dispatcher before looking up the name or decoding parameters.
+	for _, tc := range []struct {
+		catalog *action.Catalog[*app, metadata]
+		name    string
+		data    string
+	}{
+		{catalog, "echo", `{"value":"shared"}`},
+		{newCatalog(), "echo", `{"value":"only in other"}`},
+		{catalog, "missing", `{}`},
+		{catalog, "echo", `{`},
+	} {
+		if got, err := tc.catalog.InvokeJSON(ctx, deps, tc.name, []byte(tc.data)); !errors.Is(err, action.ErrWrongRegistry) || got != nil {
+			t.Errorf("catalog InvokeJSON(%q, %q) = %v, %v; want nil, ErrWrongRegistry", tc.name, tc.data, got, err)
+		}
+	}
+	if _, err := echo.InvokeJSON(ctx, deps, []byte(`{`)); !errors.Is(err, action.ErrWrongRegistry) {
+		t.Errorf("action InvokeJSON = %v, want ErrWrongRegistry", err)
+	}
+	if _, err := echo.Call(ctx, deps, checkedParams{Value: "typed"}); !errors.Is(err, action.ErrWrongRegistry) {
+		t.Errorf("Call = %v, want ErrWrongRegistry", err)
+	}
+	if middlewareCalls != 0 || calls != 0 {
+		t.Fatalf("wrong dispatcher reached middleware %d or handler %d", middlewareCalls, calls)
+	}
+}
+
 func TestCatalogValidatesDefinitionsBeforeRegistering(t *testing.T) {
 	catalog := action.NewCatalog(action.CatalogOptions[*app, metadata]{
 		Dispatcher: func(a *app) *action.Dispatcher[*app, metadata] { return a.actions },
