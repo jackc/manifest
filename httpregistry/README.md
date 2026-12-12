@@ -585,12 +585,12 @@ over one or more field lines and `*`, and ignores `W/`. The 304 keeps `ETag`,
 `Content-Length`, `Content-Encoding`, and `Last-Modified`, as `ServeContent`
 does. The log record shows status 304 and no bytes.
 
-A content ETag saves bandwidth, not work: the handler still builds the whole
-response. A handler that knows a resource's version can set its own ETag
-(weak or strong) and check `If-None-Match` before doing the work. Streaming
-responses, responses sent early, other statuses, and other methods are left
-as the handler wrote them; `If-None-Match` on an unsafe method is not
-answered with 412, since the operation has already run by then.
+The handler still builds the whole response for a content ETag. A handler
+that knows a resource's version can set its own ETag and check
+`If-None-Match` before doing the work. The registry skips ETag generation
+and conditional checks for streaming responses, responses sent early, other
+statuses, and other methods. For a write, the application must check any
+preconditions before performing the operation.
 
 ### Compression
 
@@ -611,15 +611,23 @@ The registry then sets `Content-Encoding` and the compressed
 endpoint with `CompressGzip`, compressed or not and sent early or not, gets
 `Vary: Accept-Encoding` unless `Vary` already lists it or is `*`.
 
-A compressed response is a different representation, so a strong ETag
-becomes weak with a `-gzip` suffix (`"abc"` becomes `W/"abc-gzip"`). The
-suffix keeps the two encodings apart; weak, because the compressed bytes
-depend on the gzip level and the Go release, so the tag cannot promise them
-exactly. A weak ETag is unchanged. `If-None-Match` is checked against the ETag
-of the representation chosen for the request, so a 304 always confirms what
-the client holds. The check runs before compressing, so nothing is
-compressed only to be dropped. A response that declares trailers gets no
-`Content-Length`, compressed or not.
+Whenever the registry selects gzip, it changes a strong ETag to a weak one
+with a `-gzip` suffix (`"abc"` becomes `W/"abc-gzip"`). This applies to every
+method and status, including handler-supplied tags in `ETagHandler` mode.
+The suffix distinguishes the two encodings. The tag is weak because the
+compressed bytes depend on the gzip level and Go release. An existing weak
+ETag stays unchanged.
+
+For a 200 response to `GET` or `HEAD`, the registry checks `If-None-Match`
+against the selected representation's ETag before compressing. A match
+returns 304 and skips compression. A response that declares trailers gets
+no `Content-Length`, compressed or not.
+
+If a write returns a strong ETag for a created or updated resource and the
+body is a separate receipt, set `Compress.Mode` to `CompressOff` on that
+endpoint. This keeps the resource's ETag intact for a later `If-Match`
+request. For example, a 201 response can carry the newly created resource's
+ETag as described in [RFC 9110 §8.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8).
 
 `Level` is the gzip level, from `gzip.BestSpeed` (1) to
 `gzip.BestCompression` (9); zero means 6, `gzip.DefaultCompression`'s level.

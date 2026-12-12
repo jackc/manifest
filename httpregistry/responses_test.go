@@ -585,6 +585,56 @@ func TestGzipETagForms(t *testing.T) {
 	require.False(t, present, "no ETag is invented")
 }
 
+func TestGzipETagWithoutRevalidation(t *testing.T) {
+	for _, tc := range []struct {
+		method    string
+		status    int
+		tag, want string
+	}{
+		{"POST", 200, `"v1"`, `W/"v1-gzip"`},
+		{"GET", 203, `"v1"`, `W/"v1-gzip"`},
+		{"GET", 404, `W/"v1"`, `W/"v1"`},
+		{"POST", 200, "", ""},
+		{"GET", 203, "", ""},
+	} {
+		h := serveAll(httpregistry.Config{}, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			if tc.tag != "" {
+				rw.Header().Set("ETag", tc.tag)
+			}
+			rw.Header().Set("Content-Type", "application/json")
+			rw.WriteHeader(tc.status)
+			_, _ = io.WriteString(rw, jsonBody)
+		}))
+		req := gzipRequest(tc.method)
+		req.Header.Set("If-None-Match", "*")
+		w := serve(h, req)
+		require.Equal(t, tc.status, w.Code, tc)
+		require.Equal(t, "gzip", w.Header().Get("Content-Encoding"), tc)
+		require.Equal(t, tc.want, w.Header().Get("ETag"), tc)
+		require.Equal(t, jsonBody, gunzip(t, w.Body.Bytes()), tc)
+
+		plain := serve(h, httptest.NewRequest(tc.method, "/", nil))
+		require.Equal(t, tc.tag, plain.Header().Get("ETag"), tc)
+	}
+}
+
+func TestCompressOffPreservesCreatedResourceETag(t *testing.T) {
+	var cfg httpregistry.Config
+	cfg.Response.Compress.Mode = httpregistry.CompressOff
+	h := serveAll(cfg, http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Location", "/items/1")
+		rw.Header().Set("ETag", `"resource-v1"`)
+		rw.Header().Set("Content-Type", "application/json")
+		rw.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(rw, jsonBody)
+	}))
+	w := serve(h, gzipRequest("POST"))
+	require.Equal(t, http.StatusCreated, w.Code)
+	require.Empty(t, w.Header().Get("Content-Encoding"))
+	require.Equal(t, `"resource-v1"`, w.Header().Get("ETag"))
+	require.Equal(t, jsonBody, w.Body.String())
+}
+
 func TestGzipSniffsContentType(t *testing.T) {
 	page := "<!DOCTYPE html><html><body>" + strings.Repeat("<p>hello</p>", 200) + "</body></html>"
 	h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {

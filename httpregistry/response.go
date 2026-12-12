@@ -199,13 +199,18 @@ func (w *responseWriter) send(final bool) error {
 		// content of the GET response unknown.
 		headEmpty := w.req.Method == http.MethodHead && w.buf.Len() == 0
 		gzipped := mayCompress && w.compressible(h)
-		if w.status == http.StatusOK && (w.req.Method == http.MethodGet || w.req.Method == http.MethodHead) {
-			if policy.ETag == ETagContent && !headEmpty && h.Get("ETag") == "" {
-				h.Set("ETag", contentETag(w.buf.Bytes()))
-			}
-			if etag := h.Get("ETag"); gzipped && etag != "" {
+		canRevalidate := w.status == http.StatusOK && (w.req.Method == http.MethodGet || w.req.Method == http.MethodHead)
+		if canRevalidate && policy.ETag == ETagContent && !headEmpty && h.Get("ETag") == "" {
+			h.Set("ETag", contentETag(w.buf.Bytes()))
+		}
+		if gzipped {
+			// A handler can supply an ETag even when this method or status
+			// is ineligible for a 304. It still needs to match the encoding.
+			if etag := h.Get("ETag"); etag != "" {
 				h.Set("ETag", gzipETag(etag))
 			}
+		}
+		if canRevalidate {
 			// The condition is checked against the representation chosen
 			// for this request, so a 304 confirms what the client holds.
 			if inm := w.req.Header.Values("If-None-Match"); len(inm) > 0 && noneMatchFails(inm, h.Get("ETag")) {

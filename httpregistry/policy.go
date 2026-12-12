@@ -138,9 +138,12 @@ type CompressMode string
 const (
 	// CompressGzip gzips a buffered response sent whole when the client
 	// accepts gzip and the body is at least 1 KiB of a compressible type.
+	// When applied, it weakens strong ETags and adds a -gzip suffix on
+	// every method and status, including in ETagHandler mode.
 	CompressGzip CompressMode = "gzip"
 	// CompressOff never compresses. Declare it for responses that carry a
-	// secret next to text an attacker controls (BREACH).
+	// secret next to text an attacker controls (BREACH), or when a strong
+	// ETag identifies a resource independently of the response body.
 	CompressOff CompressMode = "off"
 )
 
