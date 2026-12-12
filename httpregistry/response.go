@@ -51,6 +51,14 @@ func (w *responseWriter) WriteHeader(code int) {
 		w.ResponseWriter.WriteHeader(code)
 		return
 	}
+	if w.status != 0 {
+		return // net/http also ignores a second status
+	}
+	// Check the same range as net/http while the handler is still inside
+	// panic recovery, before buffering the status or marking it sent.
+	if code < 100 || code > 999 {
+		panic("invalid WriteHeader code " + strconv.Itoa(code))
+	}
 	if code < 200 && code != http.StatusSwitchingProtocols {
 		// Informational responses go out at once and do not choose the
 		// status. They carry the current headers, so the security headers
@@ -64,9 +72,6 @@ func (w *responseWriter) WriteHeader(code int) {
 		w.ResponseWriter.WriteHeader(code)
 		restoreSecurityHeaders(h, saved)
 		return
-	}
-	if w.status != 0 {
-		return // net/http also ignores a second status
 	}
 	w.status = code
 	if code == http.StatusSwitchingProtocols || w.policy().Buffer == Streaming {

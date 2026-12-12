@@ -217,8 +217,13 @@ registry's only tie to `log/slog` is the `slog.Attr` type of `Attrs`.
 
 ### Panics
 
+`WriteHeader` accepts the same three-digit status codes as `net/http` (100
+through 999). If a handler supplies an invalid code before choosing a final
+status, `WriteHeader` panics immediately so the registry can recover and log
+the error. Once a final status is chosen, later calls cannot change it.
+
 Informational responses (1xx other than 101) do not count as sending the
-response.
+final response.
 
 - **Before the response is sent:** anything buffered is discarded, and the
   response headers are reset to those present when the registry called the

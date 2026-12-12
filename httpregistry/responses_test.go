@@ -319,12 +319,40 @@ func TestResponsePolicyValidation(t *testing.T) {
 	})
 }
 
+func TestInvalidStatusRecovered(t *testing.T) {
+	for _, mode := range []httpregistry.BufferMode{httpregistry.Buffered, httpregistry.Streaming} {
+		for _, code := range []int{-1, 0, 99, 1000} {
+			t.Run(string(mode)+"/"+strconv.Itoa(code), func(t *testing.T) {
+				cfg, out := slogConfig(slog.LevelInfo)
+				h := registryWith(cfg, httpregistry.ResponsePolicy{Buffer: mode}, func(rw http.ResponseWriter, r *http.Request) {
+					rw.Header().Set("Set-Cookie", "half=done")
+					rw.WriteHeader(code)
+				})
+				w := httptest.NewRecorder()
+				require.NotPanics(t, func() { h.ServeHTTP(w, httptest.NewRequest("GET", "/", nil)) })
+				require.Equal(t, http.StatusInternalServerError, w.Code)
+				require.Equal(t, "Internal Server Error\n", w.Body.String())
+				require.Empty(t, w.Result().Header.Get("Set-Cookie"))
+				rec := out.one(t)
+				require.EqualValues(t, w.Code, rec["http.response.status_code"])
+				require.Equal(t, "panic: invalid WriteHeader code "+strconv.Itoa(code), rec["error.message"])
+				require.Contains(t, rec["error.stack_trace"], "TestInvalidStatusRecovered")
+			})
+		}
+	}
+}
+
 func TestSecondStatusIgnored(t *testing.T) {
-	h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {
-		rw.WriteHeader(201)
-		rw.WriteHeader(500)
-	})
-	require.Equal(t, 201, serve(h, httptest.NewRequest("GET", "/", nil)).Code)
+	for _, first := range []int{http.StatusCreated, 999} {
+		h := registryWith(httpregistry.Config{}, httpregistry.ResponsePolicy{}, func(rw http.ResponseWriter, r *http.Request) {
+			rw.WriteHeader(first)
+			rw.WriteHeader(500)
+			rw.WriteHeader(1000)
+			rw.WriteHeader(99)
+			rw.WriteHeader(http.StatusEarlyHints)
+		})
+		require.Equal(t, first, serve(h, httptest.NewRequest("GET", "/", nil)).Code)
+	}
 }
 
 func TestContentETag(t *testing.T) {
