@@ -16,9 +16,10 @@ Names are explicit, case-sensitive, unique in the registry, and limited to
 action elsewhere never exposes it as a tool. Invalid declarations panic during
 construction, as in Manifest's other registries. This includes the SDK's own tool
 checks and `BindRaw` or `Custom` endpoints without an explicit input schema.
-Register before serving; construction is single-threaded. `Server()` freezes registration and returns the
-same SDK server on repeated calls. Use it with any SDK transport. Do not add or
-remove tools directly on that server: this bypasses the inventory.
+Construction is single-threaded. Finish `Register` and `OnPanic` setup before
+calling `Server()`. Its first call freezes registration. Concurrent calls are
+safe and return the same SDK server. Use it with any SDK transport. Adding or
+removing tools directly on that server bypasses the inventory.
 
 The application owns `mcp.ServerOptions`, capabilities, transport configuration,
 and whether its HTTP endpoint is enabled. The registry contains the tools that

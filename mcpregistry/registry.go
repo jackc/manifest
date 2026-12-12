@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -79,12 +80,15 @@ type Endpoint struct {
 	description Description
 }
 
+// Registry holds a tool catalog and its SDK server. Use the pointer returned
+// by New. A Registry must not be copied after first use.
 type Registry[M any] struct {
 	server   *mcp.Server
 	compiler Compiler[M]
 	global   []Stage
 	entries  []Entry[M]
 	names    map[string]bool
+	freeze   sync.Once
 	frozen   bool
 	onPanic  func(context.Context, Panic)
 }
@@ -197,9 +201,13 @@ func (r *Registry[M]) Register(spec Spec[M], endpoint Endpoint) {
 }
 
 // Server freezes registration and returns the same SDK server on every call.
+// Calls to Server may run concurrently once Register and OnPanic have finished.
 // Do not add/remove tools directly on it: doing so bypasses the inventory.
 // Transport construction, HTTP middleware, resources, and prompts remain SDK APIs.
-func (r *Registry[M]) Server() *mcp.Server { r.frozen = true; return r.server }
+func (r *Registry[M]) Server() *mcp.Server {
+	r.freeze.Do(func() { r.frozen = true })
+	return r.server
+}
 
 // Inventory returns a sorted snapshot, without opening stores or invoking tools.
 // Library-owned schemas and descriptions are copied. Application metadata is

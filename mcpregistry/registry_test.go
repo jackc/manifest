@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jackc/manifest/mcpregistry"
@@ -264,6 +265,31 @@ func TestSnapshotsCannotMutateServedCatalog(t *testing.T) {
 	listed, err := cs.ListTools(context.Background(), nil)
 	require.NoError(t, err)
 	require.JSONEq(t, wireJSON(t, r.Inventory().Tools[0].Tool), wireJSON(t, listed.Tools[0]))
+}
+
+func TestServerConcurrent(t *testing.T) {
+	r := registry()
+	ep := mcpregistry.Bind(operation{}, &host{}, binding())
+	r.Register(mcpregistry.Spec[metadata]{Tool: mcp.Tool{Name: "echo"}}, ep)
+
+	// Exercise both the initial freeze and concurrent reads after it.
+	var servers [8]*mcp.Server
+	for range 2 {
+		var wg sync.WaitGroup
+		for i := range servers {
+			wg.Go(func() { servers[i] = r.Server() })
+		}
+		wg.Wait()
+		for _, server := range servers {
+			require.Same(t, r.Server(), server)
+		}
+	}
+	require.PanicsWithValue(t, "mcpregistry: registration is frozen", func() {
+		r.Register(mcpregistry.Spec[metadata]{Tool: mcp.Tool{Name: "late"}}, ep)
+	})
+	require.PanicsWithValue(t, "mcpregistry: registration is frozen", func() {
+		r.OnPanic(func(context.Context, mcpregistry.Panic) {})
+	})
 }
 
 func TestRegistriesAreIndependent(t *testing.T) {
