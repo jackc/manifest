@@ -87,22 +87,23 @@ including intentionally returning protocol errors. Normal typed handler errors
 use the SDK's tool-error handling; raw binding errors produce `IsError` results.
 
 Wiring bugs detected during a call, such as an error policy returning nil or a
-stage returning a nil context, produce an `internal error` tool result rather
-than a panic. The SDK runs handlers in their own goroutines without recovering
-panics, so one would stop the whole server.
+stage returning a nil context, produce an `internal error` tool result.
 
-For the same reason the registry recovers a panic anywhere in a tool call: in
-its stages, its operation or handler, its error policy, or its result
-formatter, for every endpoint kind. The client receives the same `internal
-error` tool result, never the panic value, and the server keeps serving.
-`OnPanic(func(ctx, Panic))`, set before `Server`, reports it; without it, the
-panic is logged to `slog.Default` at `ERROR` with its tool and stack. The
-report runs on the goroutine that panicked, with the call's context as the
-stages that completed left it, so `Panic.Stack` locates the panic and the
-context carries whatever the transport attached, such as an HTTP request's
-log record. It must not panic. Receiving middleware the application adds to
-the SDK server, and SDK protocol methods other than tool calls, are outside
-the registry: recover there in the application.
+The registry installs receiving middleware to recover panics during
+`tools/call` for registered tools. This covers stages, operations, handlers,
+error policies, result formatters, and the SDK's decoding of typed arguments
+and encoding of typed results. The client receives an `internal error` tool
+result without the panic value and can keep using the same session.
+
+Set `OnPanic(func(ctx, Panic))` before `Server` to receive one report on the
+goroutine that panicked, including the tool name, panic value, and stack.
+The reporter must not panic. By default the registry logs the report to
+`slog.Default` at `ERROR`. An input decoder panic uses the incoming context.
+Once a stage succeeds, the report uses the last successful stage's context,
+including when a later stage or the output encoder panics.
+
+Applications own recovery for receiving middleware they add to the SDK
+server, other protocol methods, and goroutines they start themselves.
 
 `Spec.Tool` preserves SDK tool fields, including explicit schemas, descriptions,
 annotations, and extension `_meta`. The library does not derive annotations from

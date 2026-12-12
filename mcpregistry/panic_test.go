@@ -29,6 +29,70 @@ func (panicRawOperation) InvokeJSON(context.Context, *rawHost, []byte) (any, err
 	panic("raw boom")
 }
 
+type panicInput struct{}
+
+func (*panicInput) UnmarshalJSON([]byte) error { panic("input codec boom") }
+
+type panicOutput struct{}
+
+func (panicOutput) MarshalJSON() ([]byte, error) { panic("output codec boom") }
+
+type panicOutputOperation struct{ operation }
+
+func (panicOutputOperation) Call(context.Context, *host, params) (panicOutput, error) {
+	return panicOutput{}, nil
+}
+
+// The SDK decodes arguments before the typed callback and encodes its output
+// after the callback has returned. Both must be inside the recovery boundary.
+func TestTypedCodecPanicsAreRecovered(t *testing.T) {
+	r := registry(mcpregistry.Stage{Name: "caller", Prepare: func(ctx context.Context, _ *mcp.CallToolRequest) (context.Context, error) {
+		return context.WithValue(ctx, callerKey{}, "prepared"), nil
+	}})
+	object := map[string]any{"type": "object"}
+	r.Register(mcpregistry.Spec[metadata]{Tool: mcp.Tool{Name: "decode", InputSchema: object}}, mcpregistry.Typed(func(context.Context, *mcp.CallToolRequest, panicInput) (*mcp.CallToolResult, any, error) {
+		return nil, nil, nil
+	}))
+	r.Register(mcpregistry.Spec[metadata]{Tool: mcp.Tool{Name: "encode", OutputSchema: object}}, mcpregistry.Bind(panicOutputOperation{}, &host{}, binding()))
+	r.Register(mcpregistry.Spec[metadata]{Tool: mcp.Tool{Name: "echo"}}, mcpregistry.Bind(operation{}, &host{}, binding()))
+
+	type report struct {
+		mcpregistry.Panic
+		caller string
+	}
+	reports := make(chan report, 2)
+	r.OnPanic(func(ctx context.Context, p mcpregistry.Panic) {
+		caller, _ := ctx.Value(callerKey{}).(string)
+		reports <- report{p, caller}
+	})
+	server := r.Server()
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			return next(context.WithValue(ctx, callerKey{}, "received"), method, req)
+		}
+	})
+	cs := connect(t, server)
+	for _, tc := range []struct{ tool, value, caller string }{
+		{"decode", "input codec boom", "received"},
+		{"encode", "output codec boom", "prepared"},
+	} {
+		result := call(t, cs, tc.tool, params{Value: "x"}, nil)
+		require.True(t, result.IsError)
+		require.Equal(t, "internal error", textOf(t, result))
+		require.NotContains(t, wireJSON(t, result), tc.value)
+		require.Len(t, reports, 1)
+		got := <-reports
+		require.Equal(t, tc.tool, got.Tool)
+		require.Equal(t, tc.value, got.Value)
+		require.Equal(t, tc.caller, got.caller)
+		require.Contains(t, string(got.Stack), "panic_test.go")
+
+		ok := call(t, cs, "echo", params{Value: "still serving"}, nil)
+		require.False(t, ok.IsError)
+		require.Equal(t, "still serving", ok.StructuredContent.(map[string]any)["value"])
+	}
+}
+
 // The SDK runs each request on its own goroutine without recovering, so a tool
 // panic must become a tool error rather than stop the server.
 func TestToolPanicsAreRecoveredForEveryEndpointKind(t *testing.T) {
@@ -40,6 +104,11 @@ func TestToolPanicsAreRecoveredForEveryEndpointKind(t *testing.T) {
 			panic("stage boom")
 		}
 		return context.WithValue(ctx, callerKey{}, "prepared"), nil
+	}}, mcpregistry.Stage{Name: "next", Prepare: func(ctx context.Context, req *mcp.CallToolRequest) (context.Context, error) {
+		if req.Params.Meta["mode"] == "later-stage-panic" {
+			panic("later stage boom")
+		}
+		return ctx, nil
 	}})
 	r.OnPanic(func(ctx context.Context, p mcpregistry.Panic) {
 		mu.Lock()
@@ -63,7 +132,11 @@ func TestToolPanicsAreRecoveredForEveryEndpointKind(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			for _, tc := range []struct {
 				mode, value, caller string
-			}{{"", value, "prepared"}, {"stage-panic", "stage boom", ""}} {
+			}{
+				{"", value, "prepared"},
+				{"stage-panic", "stage boom", ""},
+				{"later-stage-panic", "later stage boom", "prepared"},
+			} {
 				mu.Lock()
 				reports, callers = nil, nil
 				mu.Unlock()

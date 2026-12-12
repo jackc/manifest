@@ -63,8 +63,8 @@ type Inventory[M any] struct {
 	Tools     []Entry[M] `json:"tools"`
 }
 
-// Panic describes a panic recovered from a tool call: from its stages, its
-// operation or handler, its error policy, or its result formatter.
+// Panic describes a panic recovered from a tool call, including typed argument
+// decoding and result encoding by the SDK.
 type Panic struct {
 	Tool  string
 	Value any
@@ -74,7 +74,7 @@ type Panic struct {
 // Endpoint can only be built by Bind, BindRaw, Typed, or Custom. Its handler
 // and description cannot be supplied independently by registration callers.
 type Endpoint struct {
-	install     func(*mcp.Server, *mcp.Tool, []Stage, recoverer)
+	install     func(*mcp.Server, *mcp.Tool, []Stage)
 	describe    func(*mcp.Tool)
 	description Description
 }
@@ -88,10 +88,6 @@ type Registry[M any] struct {
 	frozen   bool
 	onPanic  func(context.Context, Panic)
 }
-
-// recoverer reports a panic recovered from a tool call. It must be called from
-// the deferred function that recovered it, so the stack is the panicking one.
-type recoverer func(ctx context.Context, value any)
 
 // OnPanic sets how a recovered tool panic is reported, replacing the default
 // ERROR record on slog.Default. It runs on the goroutine that panicked, with
@@ -108,19 +104,42 @@ func (r *Registry[M]) OnPanic(report func(context.Context, Panic)) {
 	r.onPanic = report
 }
 
-// recovered reports a tool panic. The SDK runs each request on its own
-// goroutine without recovering, so an unrecovered panic would stop the
-// whole server.
-func (r *Registry[M]) recovered(tool string) recoverer {
-	return func(ctx context.Context, value any) {
-		stack := make([]byte, 16<<10)
-		stack = stack[:runtime.Stack(stack, false)]
-		if r.onPanic != nil {
-			r.onPanic(ctx, Panic{Tool: tool, Value: value, Stack: stack})
-			return
+type callKey struct{}
+
+// The receiving middleware and prepare run on the same goroutine. Keep the
+// last successful stage's context available even after the callback returns.
+type callState struct {
+	ctx context.Context
+}
+
+// The SDK decodes inputs before the typed callback and encodes outputs after
+// it returns. Only receiving middleware surrounds both steps.
+func (r *Registry[M]) recoverToolPanics(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (result mcp.Result, err error) {
+		call, ok := req.(*mcp.CallToolRequest)
+		if method != "tools/call" || !ok || call == nil || call.Params == nil || !r.names[call.Params.Name] {
+			return next(ctx, method, req)
 		}
-		slog.Default().LogAttrs(ctx, slog.LevelError, fmt.Sprintf("mcpregistry: panic calling tool %s: %v", tool, value), slog.String("stack", string(stack)))
+		tool := call.Params.Name
+		state := &callState{ctx: ctx}
+		defer func() {
+			if p := recover(); p != nil {
+				r.reportPanic(state.ctx, tool, p)
+				result, err = toolError(errInternal), nil
+			}
+		}()
+		return next(context.WithValue(ctx, callKey{}, state), method, req)
 	}
+}
+
+func (r *Registry[M]) reportPanic(ctx context.Context, tool string, value any) {
+	stack := make([]byte, 16<<10)
+	stack = stack[:runtime.Stack(stack, false)]
+	if r.onPanic != nil {
+		r.onPanic(ctx, Panic{Tool: tool, Value: value, Stack: stack})
+		return
+	}
+	slog.Default().LogAttrs(ctx, slog.LevelError, fmt.Sprintf("mcpregistry: panic calling tool %s: %v", tool, value), slog.String("stack", string(stack)))
 }
 
 // New owns a fresh SDK server. Options and protocol capabilities are chosen by
@@ -130,7 +149,9 @@ func New[M any](implementation *mcp.Implementation, options *mcp.ServerOptions, 
 		panic("mcpregistry: metadata compiler is required")
 	}
 	validateStages(global)
-	return &Registry[M]{server: mcp.NewServer(implementation, options), compiler: compiler, global: slices.Clone(global), names: map[string]bool{}}
+	r := &Registry[M]{server: mcp.NewServer(implementation, options), compiler: compiler, global: slices.Clone(global), names: map[string]bool{}}
+	r.server.AddReceivingMiddleware(r.recoverToolPanics)
+	return r
 }
 
 func (r *Registry[M]) Register(spec Spec[M], endpoint Endpoint) {
@@ -166,7 +187,7 @@ func (r *Registry[M]) Register(spec Spec[M], endpoint Endpoint) {
 	if endpoint.describe != nil {
 		endpoint.describe(&spec.Tool)
 	}
-	install(endpoint, r.server, &served, stages, r.recovered(spec.Tool.Name))
+	install(endpoint, r.server, &served, stages)
 	names := make([]string, 0, len(stages))
 	for _, stage := range stages {
 		names = append(names, stage.Name)
@@ -204,13 +225,13 @@ func (r *Registry[M]) Inventory() Inventory[M] {
 }
 
 // Report SDK declaration panics (such as invalid schemas) as registry errors.
-func install(endpoint Endpoint, server *mcp.Server, tool *mcp.Tool, stages []Stage, report recoverer) {
+func install(endpoint Endpoint, server *mcp.Server, tool *mcp.Tool, stages []Stage) {
 	defer func() {
 		if p := recover(); p != nil {
 			panic(fmt.Sprintf("mcpregistry: %v", p))
 		}
 	}()
-	endpoint.install(server, tool, stages, report)
+	endpoint.install(server, tool, stages)
 }
 
 // errInternal reports call-time wiring bugs, such as a nil context from a stage
@@ -219,6 +240,7 @@ func install(endpoint Endpoint, server *mcp.Server, tool *mcp.Tool, stages []Sta
 var errInternal = errors.New("internal error")
 
 func prepare(ctx context.Context, req *mcp.CallToolRequest, stages []Stage) (context.Context, error) {
+	state, _ := ctx.Value(callKey{}).(*callState)
 	for _, stage := range stages {
 		var err error
 		ctx, err = stage.Prepare(ctx, req)
@@ -227,6 +249,9 @@ func prepare(ctx context.Context, req *mcp.CallToolRequest, stages []Stage) (con
 		}
 		if ctx == nil {
 			return nil, errInternal
+		}
+		if state != nil {
+			state.ctx = ctx
 		}
 	}
 	return ctx, nil
